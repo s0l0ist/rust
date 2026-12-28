@@ -8,6 +8,8 @@ use rustc_trait_selection::infer::TyCtxtInferExt as _;
 use rustc_trait_selection::traits;
 use rustc_span::{Spanned, sym};
 
+use super::sync_locks::{SyncTarget, SyncTargetBase};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PointerOrigin {
     SafePrivate,
@@ -31,6 +33,7 @@ pub(crate) struct AbstractState {
     pub(crate) global_mut_static_locals: DenseBitSet<Local>,
     pub(crate) mut_ref_target: IndexVec<Local, Option<Local>>,
     pub(crate) closure_upvars: IndexVec<Local, Vec<Local>>,
+    pub(crate) sync_targets: IndexVec<Local, Vec<SyncTarget>>,
 }
 
 impl AbstractState {
@@ -62,6 +65,7 @@ impl AbstractState {
             global_mut_static_locals: DenseBitSet::new_empty(local_count),
             mut_ref_target: IndexVec::from_elem_n(None, local_count),
             closure_upvars: IndexVec::from_elem_n(Vec::new(), local_count),
+            sync_targets: IndexVec::from_elem_n(Vec::new(), local_count),
         };
 
         for (local, decl) in body.local_decls.iter_enumerated() {
@@ -81,6 +85,8 @@ impl AbstractState {
                     state.ptr_origin[local] = PointerOrigin::Tls;
                 } else {
                     state.global_static_locals.insert(local);
+                    state.sync_targets[local]
+                        .push(SyncTarget { base: SyncTargetBase::Static(def_id, 0), field: None });
                     if tcx.is_mutable_static(def_id) {
                         state.global_mut_static_locals.insert(local);
                         state.ptr_origin[local] = PointerOrigin::UnknownRaw;
@@ -108,9 +114,62 @@ impl AbstractState {
             }
             if idx < 64 {
                 state.arg_dep_masks[local] = 1u64 << idx;
+                state.sync_targets[local]
+                    .push(SyncTarget { base: SyncTargetBase::Arg(idx as u8), field: None });
             }
         }
         state
+    }
+
+    pub(crate) fn add_sync_target(&mut self, local: Local, target: SyncTarget) -> bool {
+        let targets = &mut self.sync_targets[local];
+        if targets.len() >= 4 || targets.contains(&target) {
+            return false;
+        }
+        targets.push(target);
+        true
+    }
+
+    pub(crate) fn place_sync_targets(
+        &self,
+        place: Place<'_>,
+        treat_local_as_base: bool,
+    ) -> Vec<SyncTarget> {
+        let first_field = place.projection.iter().find_map(|elem| match elem {
+            ProjectionElem::Field(field, _) => Some(field),
+            _ => None,
+        });
+        let existing = &self.sync_targets[place.local];
+        if !existing.is_empty() {
+            existing
+                .iter()
+                .map(|target| SyncTarget {
+                    base: target.base,
+                    field: target.field.or(first_field),
+                })
+                .collect()
+        } else if treat_local_as_base {
+            vec![SyncTarget { base: SyncTargetBase::Local(place.local), field: first_field }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn operand_sync_targets<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        operand: &Operand<'tcx>,
+    ) -> Vec<SyncTarget> {
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => self.place_sync_targets(*place, false),
+            Operand::Constant(constant) => constant_global_static_target(tcx, constant)
+                .filter(|&(def_id, _)| !tcx.is_thread_local_static(def_id))
+                .map(|(def_id, offset)| {
+                    vec![SyncTarget { base: SyncTargetBase::Static(def_id, offset), field: None }]
+                })
+                .unwrap_or_default(),
+            Operand::RuntimeChecks(_) => Vec::new(),
+        }
     }
 
     pub(crate) fn local_is_guard_free(&self, local: Local) -> bool {
@@ -537,6 +596,16 @@ pub(crate) fn ty_contains_fn_ptr<'tcx>(ty: Ty<'tcx>) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn ty_can_carry_unknown_raw<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..))
+        || ty_contains_fn_ptr(ty)
+        || !ty_is_send(tcx, env, ty)
 }
 
 pub(crate) fn ty_contains_ptr_or_ref<'tcx>(
@@ -973,17 +1042,24 @@ pub(crate) fn operand_is_global_static<'tcx>(
     }
 }
 
-fn constant_global_static_def_id<'tcx>(
+fn constant_global_static_target<'tcx>(
     tcx: TyCtxt<'tcx>,
     constant: &ConstOperand<'tcx>,
-) -> Option<rustc_hir::def_id::DefId> {
+) -> Option<(rustc_hir::def_id::DefId, u64)> {
     let Const::Val(ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)), _) = constant.const_ else {
         return None;
     };
     match tcx.global_alloc(ptr.provenance.alloc_id()) {
-        interpret::GlobalAlloc::Static(def_id) => Some(def_id),
+        interpret::GlobalAlloc::Static(def_id) => Some((def_id, ptr.into_raw_parts().1.bytes())),
         _ => None,
     }
+}
+
+fn constant_global_static_def_id<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> Option<rustc_hir::def_id::DefId> {
+    constant_global_static_target(tcx, constant).map(|(def_id, _)| def_id)
 }
 
 pub(crate) fn constant_is_mutable_global_static<'tcx>(

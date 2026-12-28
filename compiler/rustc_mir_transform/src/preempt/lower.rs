@@ -8,7 +8,8 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::{Span, Spanned, sym};
 
 use super::analysis::{
-    PreemptHazardAnalysisResult, analyze_for_lowering, fully_monomorphized_body,
+    PreemptHazardAnalysisResult, analyze_for_lowering, cfg_has_backedge,
+    fully_monomorphized_body,
 };
 
 #[derive(Clone, Copy)]
@@ -46,6 +47,13 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
         || summary.is_boundary
         || super::analysis::is_naked_fn(tcx, def_id)
         || rustc_middle::middle::preempt::has_preempt_uninstrumented_attr(tcx, def_id)
+    {
+        return None;
+    }
+    if summary.is_section_protected_leaf
+        && tcx.sess.opts.unstable_opts.preempt_diagnostics
+            == rustc_session::config::PreemptDiagnostics::None
+        && tcx.sess.opts.unstable_opts.preempt_summary_report.is_none()
     {
         return None;
     }
@@ -107,13 +115,6 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
     Some(body)
 }
 
-fn cfg_has_backedge(body: &Body<'_>) -> bool {
-    let dominators = body.basic_blocks.dominators();
-    body.basic_blocks.iter_enumerated().any(|(source, block)| {
-        block.terminator.successors().any(|target| dominators.dominates(target, source))
-    })
-}
-
 fn has_safe_loop(body: &Body<'_>, result: &PreemptHazardAnalysisResult) -> bool {
     let dominators = body.basic_blocks.dominators();
     body.basic_blocks.iter_enumerated().any(|(source, block)| {
@@ -165,6 +166,12 @@ pub(crate) fn instrument_body<'tcx>(
     body: &mut Body<'tcx>,
     result: &PreemptHazardAnalysisResult,
 ) {
+    if result.summary.is_section_protected_leaf
+        && result.poison_blocks.is_empty()
+        && !result.needs_indefinite_poison
+    {
+        return;
+    }
     if body.tainted_by_errors.is_some()
         || result.summary.is_runtime_internal
         || body.source.promoted.is_some()

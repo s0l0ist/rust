@@ -32,6 +32,7 @@ impl<T> Storage<T> {
     ///
     /// # Safety
     /// The `self` reference must remain valid until the TLS destructor is run.
+    #[rustc_preempt_runtime]
     #[inline]
     pub unsafe fn get(&self) -> *const T {
         if let State::Alive = self.state.get() {

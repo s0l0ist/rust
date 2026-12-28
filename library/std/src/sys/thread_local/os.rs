@@ -167,6 +167,7 @@ impl<T: 'static, const ALIGN: usize> Storage<T, ALIGN> {
     ///
     /// The resulting pointer may not be used after reentrant inialialization
     /// or thread destruction has occurred.
+    #[rustc_preempt_runtime]
     #[inline]
     pub fn get(&'static self, i: Option<&mut Option<T>>, f: impl FnOnce() -> T) -> *const T {
         let key = self.key.force();

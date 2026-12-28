@@ -4,23 +4,62 @@
 #![rustc_preempt_runtime]
 
 use crate::marker::PhantomData;
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 use crate::ptr;
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 use crate::sync::atomic::{Atomic, AtomicBool, AtomicPtr, AtomicUsize, Ordering, compiler_fence};
 use crate::{fmt, mem};
 
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 const POISON_BIT: usize = 1usize << (usize::BITS - 1);
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 const DEPTH_MASK: usize = !POISON_BIT;
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
+const HARD_POLL_ACTIVE_BIT: usize = 1usize << (usize::BITS - 1);
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
+const EXPLICIT_MASK: usize = !HARD_POLL_ACTIVE_BIT;
 
 /// Per-thread preemption deferral state.
 ///
 /// `depth` and `pending` are stored as separate atomics so a Unix signal
 /// handler setting `pending` between the owning thread's load and store of
 /// `depth` can never be clobbered.
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 #[repr(C)]
 #[unstable(feature = "preempt", issue = "none")]
 pub struct DeferState {
@@ -28,29 +67,44 @@ pub struct DeferState {
     depth: Atomic<usize>,
     /// Latched when a preemption arrives while this thread is deferred.
     pending: Atomic<bool>,
+    /// Explicit deferral depth and the current hard-poll state.
+    explicit_state: Atomic<usize>,
     /// Pointer to this thread's lazily allocated `Send`-guard deferral depth
     /// counter, or null if no `Send` guard has deferred on this thread.
     send_state: AtomicPtr<Atomic<usize>>,
 }
 
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 #[unstable(feature = "preempt", issue = "none")]
 impl fmt::Debug for DeferState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeferState")
             .field("depth", &self.depth.load(Ordering::Relaxed))
             .field("pending", &self.pending.load(Ordering::Relaxed))
+            .field("explicit_depth", &self.explicit_depth())
+            .field("hard_poll_active", &self.is_hard_poll_active())
             .finish_non_exhaustive()
     }
 }
 
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 impl DeferState {
     #[allow(dead_code)]
     const fn new() -> Self {
         Self {
             depth: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
+            explicit_state: AtomicUsize::new(0),
             send_state: AtomicPtr::new(ptr::null_mut()),
         }
     }
@@ -93,6 +147,83 @@ impl DeferState {
             // SAFETY: `send_ptr` points to the owning thread's live `Atomic<usize>`.
             local.saturating_add(unsafe { (*send_ptr).load(Ordering::Relaxed) })
         }
+    }
+
+    /// Returns whether the calling thread is inside a hard-poll window.
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn is_hard_poll_active(&self) -> bool {
+        self.explicit_state.load(Ordering::Relaxed) & HARD_POLL_ACTIVE_BIT != 0
+    }
+
+    /// Sets the hard-poll state and returns its previous value.
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn set_hard_poll_active(&self, active: bool) -> bool {
+        compiler_fence(Ordering::SeqCst);
+        let cur = self.explicit_state.load(Ordering::Relaxed);
+        let prev = cur & HARD_POLL_ACTIVE_BIT != 0;
+        let next = (cur & EXPLICIT_MASK) | if active { HARD_POLL_ACTIVE_BIT } else { 0 };
+        self.explicit_state.store(next, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+        prev
+    }
+
+    /// Returns the explicit deferral depth, including cross-thread `Send` guards.
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn explicit_depth(&self) -> usize {
+        let local = self.explicit_state.load(Ordering::Relaxed) & EXPLICIT_MASK;
+        let send_ptr = self.send_state.load(Ordering::Relaxed);
+        if send_ptr.is_null() {
+            local
+        } else {
+            // SAFETY: `send_ptr` points to the owning thread's live `Atomic<usize>`.
+            local.saturating_add(unsafe { (*send_ptr).load(Ordering::Acquire) })
+        }
+    }
+
+    /// Stores the explicit thread-local deferral depth.
+    #[doc(hidden)]
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn store_explicit_depth(&self, depth: usize) {
+        compiler_fence(Ordering::SeqCst);
+        let cur = self.explicit_state.load(Ordering::Relaxed);
+        self.explicit_state
+            .store((cur & HARD_POLL_ACTIVE_BIT) | depth.min(EXPLICIT_MASK), Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Replaces the explicit thread-local deferral depth and returns its old value.
+    #[doc(hidden)]
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn swap_explicit_depth(&self, depth: usize) -> usize {
+        compiler_fence(Ordering::SeqCst);
+        let cur = self.explicit_state.load(Ordering::Relaxed);
+        self.explicit_state
+            .store((cur & HARD_POLL_ACTIVE_BIT) | depth.min(EXPLICIT_MASK), Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+        cur & EXPLICIT_MASK
+    }
+
+    /// Replaces the explicit deferral depth and hard-poll state, returning both old values.
+    #[doc(hidden)]
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn swap_explicit_state(
+        &self,
+        explicit_depth: usize,
+        hard_poll_active: bool,
+    ) -> (usize, bool) {
+        compiler_fence(Ordering::SeqCst);
+        let cur = self.explicit_state.load(Ordering::Relaxed);
+        let next = explicit_depth.min(EXPLICIT_MASK)
+            | if hard_poll_active { HARD_POLL_ACTIVE_BIT } else { 0 };
+        self.explicit_state.store(next, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+        (cur & EXPLICIT_MASK, cur & HARD_POLL_ACTIVE_BIT != 0)
     }
 
     /// Returns `true` if a deferred preemption is currently latched in `self`.
@@ -198,14 +329,24 @@ impl DeferState {
 }
 
 /// No-op fallback state when compiler support or target facilities are unavailable.
-#[cfg(not(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8")))]
+#[cfg(not(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+)))]
 #[repr(C)]
 #[unstable(feature = "preempt", issue = "none")]
 pub struct DeferState {
     _private: (),
 }
 
-#[cfg(not(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8")))]
+#[cfg(not(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+)))]
 #[unstable(feature = "preempt", issue = "none")]
 impl fmt::Debug for DeferState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -213,7 +354,12 @@ impl fmt::Debug for DeferState {
     }
 }
 
-#[cfg(not(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8")))]
+#[cfg(not(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+)))]
 impl DeferState {
     #[allow(dead_code)]
     const fn new() -> Self {
@@ -242,6 +388,53 @@ impl DeferState {
     #[inline]
     pub fn depth(&self) -> usize {
         0
+    }
+
+    /// Returns whether the calling thread is inside a hard-poll window.
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn is_hard_poll_active(&self) -> bool {
+        false
+    }
+
+    /// Sets the hard-poll state and returns its previous value.
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn set_hard_poll_active(&self, _active: bool) -> bool {
+        false
+    }
+
+    /// Returns the explicit deferral depth, including cross-thread `Send` guards.
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn explicit_depth(&self) -> usize {
+        0
+    }
+
+    /// Stores the explicit thread-local deferral depth.
+    #[doc(hidden)]
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn store_explicit_depth(&self, _depth: usize) {}
+
+    /// Replaces the explicit thread-local deferral depth and returns its old value.
+    #[doc(hidden)]
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn swap_explicit_depth(&self, _depth: usize) -> usize {
+        0
+    }
+
+    /// Replaces the explicit deferral depth and hard-poll state, returning both old values.
+    #[doc(hidden)]
+    #[unstable(feature = "preempt", issue = "none")]
+    #[inline(always)]
+    pub fn swap_explicit_state(
+        &self,
+        _explicit_depth: usize,
+        _hard_poll_active: bool,
+    ) -> (usize, bool) {
+        (0, false)
     }
 
     /// Returns `true` if a deferred preemption is currently latched in `self`.
@@ -277,13 +470,18 @@ impl DeferState {
     #[doc(hidden)]
     #[unstable(feature = "preempt", issue = "none")]
     #[inline]
-    pub fn load_depth(&self, _order: crate::sync::atomic::Ordering) -> usize { 0 }
+    pub fn load_depth(&self, _order: crate::sync::atomic::Ordering) -> usize {
+        0
+    }
 
     #[cfg(all(target_has_atomic = "ptr", target_has_atomic = "8"))]
     #[doc(hidden)]
     #[unstable(feature = "preempt", issue = "none")]
     #[inline]
-    pub fn load_send_state(&self, _order: crate::sync::atomic::Ordering) -> *mut crate::sync::atomic::Atomic<usize> {
+    pub fn load_send_state(
+        &self,
+        _order: crate::sync::atomic::Ordering,
+    ) -> *mut crate::sync::atomic::Atomic<usize> {
         crate::ptr::null_mut()
     }
 
@@ -291,13 +489,20 @@ impl DeferState {
     #[doc(hidden)]
     #[unstable(feature = "preempt", issue = "none")]
     #[inline]
-    pub fn store_send_state(&self, _ptr: *mut crate::sync::atomic::Atomic<usize>, _order: crate::sync::atomic::Ordering) {}
+    pub fn store_send_state(
+        &self,
+        _ptr: *mut crate::sync::atomic::Atomic<usize>,
+        _order: crate::sync::atomic::Ordering,
+    ) {
+    }
 
     #[cfg(all(target_has_atomic = "ptr", target_has_atomic = "8"))]
     #[doc(hidden)]
     #[unstable(feature = "preempt", issue = "none")]
     #[inline]
-    pub fn take_pending(&self) -> bool { false }
+    pub fn take_pending(&self) -> bool {
+        false
+    }
 
     #[cfg(all(target_has_atomic = "ptr", target_has_atomic = "8"))]
     #[doc(hidden)]
@@ -312,18 +517,20 @@ impl DeferState {
     pub fn release_yield_hold(&self) {}
 }
 
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 mod imp {
     use super::DeferState;
     #[cfg(target_has_atomic = "32")]
     use crate::sync::atomic::AtomicU32;
-    use crate::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
+    use crate::sync::atomic::{Ordering, compiler_fence};
 
     #[thread_local]
     static DEFER_STATE: DeferState = DeferState::new();
-
-    #[thread_local]
-    static EXPLICIT_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
     #[cfg(target_has_atomic = "32")]
     #[thread_local]
@@ -339,14 +546,23 @@ mod imp {
     }
 
     #[inline(always)]
+    pub(super) fn state_ref() -> &'static DeferState {
+        &DEFER_STATE
+    }
+
+    #[inline(always)]
     pub(super) fn enter() {
-        let d = DEFER_STATE.depth.load(Ordering::Relaxed);
+        let state = &DEFER_STATE;
+        let d = state.depth.load(Ordering::Relaxed);
         let count = d & super::DEPTH_MASK;
         let next = (d & super::POISON_BIT) | count.saturating_add(1).min(super::DEPTH_MASK);
-        DEFER_STATE.depth.store(next, Ordering::Relaxed);
+        state.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
-        let explicit = EXPLICIT_DEPTH.load(Ordering::Relaxed);
-        EXPLICIT_DEPTH.store(explicit.saturating_add(1), Ordering::Relaxed);
+        let explicit = state.explicit_state.load(Ordering::Relaxed);
+        let count = explicit & super::EXPLICIT_MASK;
+        let next = (explicit & super::HARD_POLL_ACTIVE_BIT)
+            | count.saturating_add(1).min(super::EXPLICIT_MASK);
+        state.explicit_state.store(next, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -387,26 +603,34 @@ mod imp {
 
     #[inline(always)]
     pub(super) fn exit() {
+        let state = &DEFER_STATE;
         compiler_fence(Ordering::SeqCst);
-        let explicit = EXPLICIT_DEPTH.load(Ordering::Relaxed);
-        EXPLICIT_DEPTH.store(explicit.saturating_sub(1), Ordering::Relaxed);
-        compiler_exit();
+        let explicit = state.explicit_state.load(Ordering::Relaxed);
+        let count = explicit & super::EXPLICIT_MASK;
+        let next = (explicit & super::HARD_POLL_ACTIVE_BIT) | count.saturating_sub(1);
+        state.explicit_state.store(next, Ordering::Relaxed);
+        compiler_exit_state(state);
     }
 
     #[inline(always)]
-    pub(super) fn compiler_exit() {
+    fn compiler_exit_state(state: &DeferState) {
         compiler_fence(Ordering::SeqCst);
-        let d = DEFER_STATE.depth.load(Ordering::Relaxed);
+        let d = state.depth.load(Ordering::Relaxed);
         let count = d & super::DEPTH_MASK;
         if count == 0 {
             return;
         }
         let next = (d & super::POISON_BIT) | count.saturating_sub(1);
-        DEFER_STATE.depth.store(next, Ordering::Relaxed);
+        state.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
-        if next == 0 && DEFER_STATE.pending.load(Ordering::Relaxed) {
+        if next == 0 && state.pending.load(Ordering::Relaxed) {
             exit_slow();
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn compiler_exit() {
+        compiler_exit_state(&DEFER_STATE);
     }
 
     #[cold]
@@ -498,33 +722,36 @@ mod imp {
 
     #[inline(always)]
     pub(super) fn explicit_depth() -> usize {
-        let local = EXPLICIT_DEPTH.load(Ordering::Acquire);
-        let send_ptr = DEFER_STATE.send_state.load(Ordering::Acquire);
-        if send_ptr.is_null() {
-            local
-        } else {
-            // SAFETY: `send_ptr` points to the owning thread's live `Atomic<usize>`.
-            local.saturating_add(unsafe { (*send_ptr).load(Ordering::Acquire) })
-        }
+        DEFER_STATE.explicit_depth()
     }
 
     #[inline(always)]
     pub(super) fn store_explicit_depth(depth: usize) {
-        compiler_fence(Ordering::SeqCst);
-        EXPLICIT_DEPTH.store(depth, Ordering::Relaxed);
-        compiler_fence(Ordering::SeqCst);
+        DEFER_STATE.store_explicit_depth(depth);
     }
 
     #[inline(always)]
     pub(super) fn swap_explicit_depth(depth: usize) -> usize {
-        compiler_fence(Ordering::SeqCst);
-        let prev = EXPLICIT_DEPTH.swap(depth, Ordering::AcqRel);
-        compiler_fence(Ordering::SeqCst);
-        prev
+        DEFER_STATE.swap_explicit_depth(depth)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_hard_poll_active() -> bool {
+        DEFER_STATE.is_hard_poll_active()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_hard_poll_active(active: bool) -> bool {
+        DEFER_STATE.set_hard_poll_active(active)
     }
 }
 
-#[cfg(not(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8")))]
+#[cfg(not(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+)))]
 mod imp {
     use super::DeferState;
 
@@ -608,6 +835,16 @@ mod imp {
     #[inline(always)]
     pub(super) fn swap_explicit_depth(_depth: usize) -> usize {
         0
+    }
+
+    #[inline(always)]
+    pub(super) fn is_hard_poll_active() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(super) fn set_hard_poll_active(_active: bool) -> bool {
+        false
     }
 }
 
@@ -695,13 +932,44 @@ fn poll_point_slow() {
 #[unstable(feature = "preempt", issue = "none")]
 #[derive(Debug)]
 pub struct TaskDeferDomain {
-    #[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+    #[cfg(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    ))]
     saved_compiler_depth: usize,
     _not_send: PhantomData<*const ()>,
 }
 
+/// Guard that restores the previous hard-poll state when dropped.
 #[unstable(feature = "preempt", issue = "none")]
-impl !crate::marker::PreemptGuardFree for TaskDeferDomain {}
+#[derive(Debug)]
+pub struct HardPollGuard {
+    #[cfg(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    ))]
+    prev_active: bool,
+    _not_send: PhantomData<*const ()>,
+}
+
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
+#[unstable(feature = "preempt", issue = "none")]
+impl Drop for HardPollGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = imp::set_hard_poll_active(self.prev_active);
+    }
+}
+
 #[unstable(feature = "preempt", issue = "none")]
 impl !crate::marker::PreemptValue for TaskDeferDomain {}
 
@@ -709,29 +977,131 @@ impl !crate::marker::PreemptValue for TaskDeferDomain {}
 #[unstable(feature = "preempt", issue = "none")]
 #[inline]
 pub fn enter_task_domain() -> TaskDeferDomain {
-    #[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+    #[cfg(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    ))]
     {
-        let explicit_depth = imp::explicit_depth();
+        let state = imp::state_ref();
+        let explicit_depth = state.explicit_depth();
         assert!(explicit_depth == 0, "task boundary entered with an active explicit deferral");
-        let saved_compiler_depth = imp::load_raw_depth();
-        imp::store_raw_depth(saved_compiler_depth & POISON_BIT);
+        compiler_fence(Ordering::SeqCst);
+        let saved_compiler_depth = state.depth.load(Ordering::Relaxed);
+        state.depth.store(saved_compiler_depth & POISON_BIT, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
         TaskDeferDomain { saved_compiler_depth, _not_send: PhantomData }
     }
-    #[cfg(not(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8")))]
+    #[cfg(not(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    )))]
     {
         TaskDeferDomain { _not_send: PhantomData }
     }
 }
 
-#[cfg(all(preempt_compiler, target_thread_local, target_has_atomic = "ptr", target_has_atomic = "8"))]
+/// Attempts to enter a task compiler-deferral domain inside an active hard-poll window.
+///
+/// Returns `None` when the window is inactive or an explicit deferral is active.
+#[unstable(feature = "preempt", issue = "none")]
+#[inline(always)]
+pub fn try_enter_task_domain() -> Option<TaskDeferDomain> {
+    #[cfg(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    ))]
+    {
+        let state = imp::state_ref();
+        if state.explicit_state.load(Ordering::Relaxed) != HARD_POLL_ACTIVE_BIT {
+            return None;
+        }
+        let send_ptr = state.send_state.load(Ordering::Relaxed);
+        if !send_ptr.is_null() {
+            // SAFETY: `send_ptr` points to this thread's live `Atomic<usize>`.
+            if unsafe { (*send_ptr).load(Ordering::Acquire) } != 0 {
+                return None;
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        let saved_compiler_depth = state.depth.load(Ordering::Relaxed);
+        state.depth.store(saved_compiler_depth & POISON_BIT, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+        Some(TaskDeferDomain { saved_compiler_depth, _not_send: PhantomData })
+    }
+    #[cfg(not(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(all(
+    preempt_compiler,
+    target_thread_local,
+    target_has_atomic = "ptr",
+    target_has_atomic = "8"
+))]
 impl Drop for TaskDeferDomain {
+    #[inline(always)]
     fn drop(&mut self) {
-        let returned_depth = imp::load_raw_depth();
+        let state = imp::state_ref();
+        compiler_fence(Ordering::SeqCst);
+        let returned_depth = state.depth.load(Ordering::Relaxed);
         let saved_count = self.saved_compiler_depth & DEPTH_MASK;
         let returned_count = returned_depth & DEPTH_MASK;
         let count = saved_count.saturating_add(returned_count).min(DEPTH_MASK);
         let poison = (self.saved_compiler_depth | returned_depth) & POISON_BIT;
-        imp::store_raw_depth(count | poison);
+        state.depth.store(count | poison, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Returns whether the calling thread is inside a hard-poll window.
+#[unstable(feature = "preempt", issue = "none")]
+#[inline(always)]
+pub fn is_hard_poll_active() -> bool {
+    imp::is_hard_poll_active()
+}
+
+/// Sets the hard-poll state and returns its previous value.
+#[unstable(feature = "preempt", issue = "none")]
+#[inline(always)]
+pub fn set_hard_poll_active(active: bool) -> bool {
+    imp::set_hard_poll_active(active)
+}
+
+/// Enters a hard-poll window that restores the previous state when dropped.
+#[unstable(feature = "preempt", issue = "none")]
+#[inline(always)]
+pub fn enter_hard_poll() -> HardPollGuard {
+    #[cfg(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    ))]
+    {
+        let prev_active = imp::set_hard_poll_active(true);
+        HardPollGuard { prev_active, _not_send: PhantomData }
+    }
+    #[cfg(not(all(
+        preempt_compiler,
+        target_thread_local,
+        target_has_atomic = "ptr",
+        target_has_atomic = "8"
+    )))]
+    {
+        HardPollGuard { _not_send: PhantomData }
     }
 }
 

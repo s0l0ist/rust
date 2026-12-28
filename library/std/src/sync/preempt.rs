@@ -4,9 +4,10 @@
 
 #[unstable(feature = "preempt", issue = "none")]
 pub use core::sync::preempt::{
-    check_poll_boundary_depth, clear_poison, enter_task_domain, explicit_depth, last_cause,
-    load_raw_depth, store_explicit_depth, store_raw_depth, swap_explicit_depth, swap_raw_depth,
-    TaskDeferDomain,
+    check_poll_boundary_depth, clear_poison, enter_hard_poll, enter_task_domain, explicit_depth,
+    is_hard_poll_active, last_cause, load_raw_depth, set_hard_poll_active,
+    store_explicit_depth, store_raw_depth, swap_explicit_depth, swap_raw_depth,
+    try_enter_task_domain, HardPollGuard, TaskDeferDomain,
 };
 
 /// Per-thread preemption deferral state layout.

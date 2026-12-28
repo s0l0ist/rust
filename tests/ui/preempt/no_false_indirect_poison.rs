@@ -9,8 +9,51 @@ use std::error::Error;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::preempt::{check_poll_boundary_depth, depth};
+use std::sync::preempt::{check_poll_boundary_depth, clear_poison, depth};
 use std::sync::Arc;
+
+static mut GLOBAL_BATCH: Option<Arc<Vec<u64>>> = None;
+static mut GLOBAL_SCALAR: u64 = 123;
+
+trait BatchProducer: Send {
+    fn next_batch(&mut self) -> Option<Result<Arc<Vec<u64>>, Box<dyn Error + Send + Sync>>>;
+}
+
+struct StaticMutBackedStream;
+
+#[inline(never)]
+fn clone_global_batch(slot: &Option<Arc<Vec<u64>>>) -> (Option<Arc<Vec<u64>>>, usize) {
+    let inside = depth();
+    (slot.clone(), inside)
+}
+
+impl BatchProducer for StaticMutBackedStream {
+    #[inline(never)]
+    fn next_batch(&mut self) -> Option<Result<Arc<Vec<u64>>, Box<dyn Error + Send + Sync>>> {
+        let (cloned, inside) = unsafe {
+            let slot = &*(&raw const GLOBAL_BATCH);
+            clone_global_batch(slot)
+        };
+        assert!(inside > 0, "reading static mut must stay deferred");
+        cloned.map(Ok)
+    }
+}
+
+#[inline(never)]
+fn get_global_mut_ptr_unpoisoned_during_body() -> (*mut u64, bool) {
+    let poisoned_before_return = check_poll_boundary_depth().1;
+    (&raw mut GLOBAL_SCALAR, poisoned_before_return)
+}
+
+struct EvilSendTlsPtr(*mut u8);
+unsafe impl Send for EvilSendTlsPtr {}
+
+#[inline(never)]
+fn get_evil_send_tls_ptr() -> (EvilSendTlsPtr, bool) {
+    let poisoned_before_return = check_poll_boundary_depth().1;
+    let ptr = TLS_VALUE.with(|c| c.as_ptr());
+    (EvilSendTlsPtr(ptr), poisoned_before_return)
+}
 
 thread_local! {
     static TLS_VALUE: Cell<u8> = const { Cell::new(23) };
@@ -206,5 +249,38 @@ fn main() {
 
     let erased: Arc<dyn AllocatorMarker + Send + Sync> = Arc::new(Marker);
     std::mem::forget(AllocatorHolder(erased));
+    check_clean();
+
+    // Cloning an owned Send + PreemptGuardFree value from `static mut` inside a dyn
+    // Stream-like vtable defers the `static mut` read itself and keeps the caller clean.
+    unsafe {
+        GLOBAL_BATCH = Some(Arc::new(vec![10, 20, 30]));
+    }
+    let mut stream: Box<dyn BatchProducer> = Box::new(StaticMutBackedStream);
+    let batch = stream.next_batch().unwrap().unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!(depth(), 0);
+    check_clean();
+    drop(batch);
+    check_clean();
+
+    // Returning a `!Send` raw pointer to `static mut` through an indirect call
+    // keeps the target body unpoisoned and poisons on Return.
+    let get_raw: fn() -> (*mut u64, bool) = get_global_mut_ptr_unpoisoned_during_body;
+    let (raw_ptr, poisoned_inside) = get_raw();
+    assert!(!raw_ptr.is_null());
+    assert!(!poisoned_inside, "PreemptIndirect must place poison on Return for self-instrumented targets");
+    assert!(check_poll_boundary_depth().1);
+    assert!(clear_poison());
+    check_clean();
+
+    // Returning a `Send` struct wrapping a TLS pointer keeps the target body
+    // unpoisoned and poisons on Return via `ReturnObligation::TiedToReturn`.
+    let get_tls: fn() -> (EvilSendTlsPtr, bool) = get_evil_send_tls_ptr;
+    let (evil, tls_poisoned_inside) = get_tls();
+    assert!(!evil.0.is_null());
+    assert!(!tls_poisoned_inside);
+    assert!(check_poll_boundary_depth().1);
+    assert!(clear_poison());
     check_clean();
 }

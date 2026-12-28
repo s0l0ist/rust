@@ -40,8 +40,8 @@ use crate::abi::FnAbiLlvmExt;
 use crate::common::{Funclet, PhiBuilder};
 use crate::context::{CodegenCx, FullCx, GenericCx, SCx};
 use crate::llvm::{
-    self, AtomicOrdering, AtomicRmwBinOp, BasicBlock, FromGeneric, FunctionSignature,
-    GEPNoWrapFlags, Metadata, TRUE, ToLlvmBool, Type, TypeKind, Value,
+    self, AtomicOrdering, AtomicRmwBinOp, AttributeKind, BasicBlock, FromGeneric,
+    FunctionSignature, GEPNoWrapFlags, Metadata, TRUE, ToLlvmBool, Type, TypeKind, Value,
 };
 use crate::type_of::LayoutLlvmExt;
 use crate::{attributes, common, llvm_util};
@@ -1238,6 +1238,28 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
     fn mark_fn_preempt_safe(&mut self, llfn: Value<'ll>) {
         let attr = llvm::CreateAttrString(self.cx.llcx, "rust-preempt-safe");
         attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &[attr]);
+    }
+
+    fn mark_fn_preempt_section_leaf(&mut self, llfn: Value<'ll>) {
+        unsafe {
+            llvm::LLVMRustRemoveEnumAttributeAtIndex(
+                llfn,
+                llvm::AttributePlace::Function.as_uint(),
+                AttributeKind::AlwaysInline,
+            );
+            llvm::LLVMRustRemoveEnumAttributeAtIndex(
+                llfn,
+                llvm::AttributePlace::Function.as_uint(),
+                AttributeKind::InlineHint,
+            );
+        }
+        let section_leaf = llvm::CreateAttrString(self.cx.llcx, "rust-preempt-section-leaf");
+        let no_inline = AttributeKind::NoInline.create_attr(self.cx.llcx);
+        attributes::apply_to_llfn(
+            llfn,
+            llvm::AttributePlace::Function,
+            &[section_leaf, no_inline],
+        );
     }
 
     fn ptr_mask(&mut self, ptr: Self::Value, mask: Self::Value) -> Self::Value {

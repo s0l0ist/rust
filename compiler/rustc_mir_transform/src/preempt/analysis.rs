@@ -1,10 +1,11 @@
-use rustc_data_structures::fx::FxHashMap;
+use rustc_attr_ir::InlineAttr;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::middle::preempt::{
     BodyEffect, DeferralCauseKind, PreemptSummary, ReturnObligation, is_preempt_boundary_attr,
-    is_preempt_runtime_attr, preempt_root_kind,
+    has_preempt_uninstrumented_attr, is_preempt_runtime_attr, preempt_root_kind,
 };
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
@@ -15,11 +16,11 @@ use super::domains::{
     AbstractState, PointerOrigin, def_id_is_ptr_addr, is_non_escaping_null_or_align_check,
     operand_is_global_static, ptr_like_pointee, rvalue_arg_dep_mask, rvalue_is_global_static,
     rvalue_is_mutable_global_static, rvalue_uses_any,
-    transfer_block_liveness_backward, ty_contains_fn_ptr, ty_owns_dyn,
+    transfer_block_liveness_backward, ty_can_carry_unknown_raw, ty_contains_fn_ptr, ty_owns_dyn,
 };
 pub(crate) use super::solver::{fully_monomorphized_body, is_naked_fn};
 use super::sync_locks::{
-    call_atomic_ordering_flags, compute_sync_critical_section,
+    SyncTarget, call_atomic_ordering_flags, compute_sync_critical_section,
     has_unreleased_acquire_reaching_return, output_ty_looks_like_sync_guard,
 };
 
@@ -93,6 +94,8 @@ struct AnalysisState {
     callee_poison: DenseBitSet<BasicBlock>,
     sync_acquire_blocks: DenseBitSet<BasicBlock>,
     sync_release_blocks: DenseBitSet<BasicBlock>,
+    sync_acquire_targets: IndexVec<BasicBlock, Vec<SyncTarget>>,
+    call_sync_release_targets: IndexVec<BasicBlock, Vec<SyncTarget>>,
     unsafe_deref_blocks: DenseBitSet<BasicBlock>,
     has_sync_acquire: bool,
     has_sync_release: bool,
@@ -146,6 +149,8 @@ impl AnalysisState {
             callee_poison: DenseBitSet::new_empty(blocks),
             sync_acquire_blocks: DenseBitSet::new_empty(blocks),
             sync_release_blocks: DenseBitSet::new_empty(blocks),
+            sync_acquire_targets: IndexVec::from_elem_n(Vec::new(), blocks),
+            call_sync_release_targets: IndexVec::from_elem_n(Vec::new(), blocks),
             unsafe_deref_blocks: DenseBitSet::new_empty(blocks),
             has_sync_acquire: summaries
                 .get(&instance)
@@ -365,11 +370,31 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         analysis.body_cause = DeferralCauseKind::SpinOrBlockingSync;
     }
 
+    let mut paired_releases = Vec::new();
+    for acq_bb in analysis.sync_acquire_blocks.iter() {
+        let acq_targets = &analysis.sync_acquire_targets[acq_bb];
+        if acq_targets.is_empty() {
+            continue;
+        }
+        for (rel_bb, rel_targets) in analysis.call_sync_release_targets.iter_enumerated() {
+            if rel_bb == acq_bb || rel_targets.is_empty() {
+                continue;
+            }
+            if acq_targets
+                .iter()
+                .any(|acq| rel_targets.iter().any(|rel| acq.matches(*rel)))
+            {
+                paired_releases.push((acq_bb, rel_bb));
+            }
+        }
+    }
+
     let sync_region = compute_sync_critical_section(
         body,
         &analysis.sync_acquire_blocks,
         &analysis.sync_release_blocks,
         &analysis.unsafe_deref_blocks,
+        &paired_releases,
         output_ty.is_unit() || matches!(output_ty.kind(), ty::Bool),
     );
     let mut self_contained_sync_section = false;
@@ -441,6 +466,7 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         has_sync_acquire: has_unreleased_sync_acquire
             && !sync_returns_guard
             && !self_contained_sync_section
+            && !analysis.domains.local_needs_drop(RETURN_PLACE)
             && body.args_iter().any(|local| {
                 matches!(body.local_decls[local].ty.kind(), ty::Ref(..) | ty::RawPtr(..))
             }),
@@ -449,14 +475,31 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         exposes_arg_addr: analysis.domains.exposed_arg_addr.contains(RETURN_PLACE),
         returns_arg_addr: analysis.domains.arg_raw_ptr.contains(RETURN_PLACE),
         escapes_arg_to_global: analysis.escapes_arg_to_global,
-        returns_unknown_raw: analysis.domains.ptr_origin[RETURN_PLACE] == PointerOrigin::UnknownRaw,
+        returns_unknown_raw: analysis.domains.ptr_origin[RETURN_PLACE]
+            == PointerOrigin::UnknownRaw
+            && ty_can_carry_unknown_raw(tcx, env, output_ty),
         stores_arg_to_upvar: analysis.stores_arg_to_upvar,
         unknown_raw_args_mask: analysis.unknown_raw_args_mask,
+        is_section_protected_leaf: false,
     };
     if summary.return_obligation != ReturnObligation::None
         && summary.body_effect == BodyEffect::Preemptible
     {
         summary.body_effect = BodyEffect::SelfContainedDeferred;
+    }
+    let leaf_causes_only_tls = analysis.causes.iter_enumerated().all(|(bb, cause)| {
+        (!analysis.deferred[bb] || cause.is_some())
+            && cause.is_none_or(|cause| {
+                matches!(cause, DeferralCauseKind::TlsRoot | DeferralCauseKind::UnsafeNonPriv)
+            })
+    });
+    if analysis.poison.is_empty()
+        && analysis.callee_poison.is_empty()
+        && !local_returns_poison
+        && leaf_causes_only_tls
+    {
+        summary.is_section_protected_leaf =
+            is_section_protected_tls_leaf(tcx, instance, body, summary);
     }
     PreemptHazardAnalysisResult {
         summary,
@@ -469,6 +512,207 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         poison_blocks: analysis.poison,
         needs_indefinite_poison: local_returns_poison,
     }
+}
+
+pub(crate) fn cfg_has_backedge(body: &Body<'_>) -> bool {
+    let dominators = body.basic_blocks.dominators();
+    body.basic_blocks.iter_enumerated().any(|(source, block)| {
+        block.terminator.successors().any(|target| dominators.dominates(target, source))
+    })
+}
+
+pub(crate) fn is_section_protected_tls_leaf<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    body: &Body<'tcx>,
+    summary: PreemptSummary,
+) -> bool {
+    if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+        || matches!(
+            instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { .. })
+            ))
+        )
+        || summary.body_effect != BodyEffect::SelfContainedDeferred
+        || summary.return_obligation != ReturnObligation::None
+        || summary.is_runtime_internal
+        || summary.is_boundary
+        || summary.returns_unknown_raw
+        || summary.unknown_raw_args_mask != 0
+        || summary.stores_arg_to_upvar
+        || summary.has_sync_acquire
+        || summary.has_sync_release
+    {
+        return false;
+    }
+
+    let is_tls_root = preempt_root_kind(tcx, instance.def_id())
+        == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls);
+    if !is_tls_root
+        && !body.basic_blocks.iter().any(|block| {
+            block.statements.iter().any(|statement| match &statement.kind {
+                StatementKind::Assign(assign) => {
+                    matches!(&assign.1, Rvalue::ThreadLocalRef(_))
+                }
+                _ => false,
+            })
+        })
+    {
+        return false;
+    }
+
+    body_is_pure_tls_leaf(tcx, instance, body, is_tls_root, 0, &mut FxHashSet::default())
+}
+
+fn body_is_pure_tls_leaf<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    body: &Body<'tcx>,
+    is_tls_root: bool,
+    depth: usize,
+    visited: &mut FxHashSet<Instance<'tcx>>,
+) -> bool {
+    if depth > 8 || !visited.insert(instance) {
+        return false;
+    }
+    let result = body_is_pure_tls_leaf_inner(tcx, body, is_tls_root, depth, visited);
+    visited.remove(&instance);
+    result
+}
+
+fn body_is_pure_tls_leaf_inner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    is_tls_root: bool,
+    depth: usize,
+    visited: &mut FxHashSet<Instance<'tcx>>,
+) -> bool {
+    if cfg_has_backedge(body) {
+        return false;
+    }
+
+    let mut indirect_calls = 0;
+    for block in body.basic_blocks.iter() {
+        for statement in &block.statements {
+            if depth > 0
+                && matches!(
+                    &statement.kind,
+                    StatementKind::Assign(assign)
+                        if matches!(&assign.1, Rvalue::ThreadLocalRef(_))
+                )
+            {
+                return false;
+            }
+        }
+        match &block.terminator.kind {
+            TerminatorKind::InlineAsm { .. } => return false,
+            TerminatorKind::Drop { place, .. }
+                if place.ty(body, tcx).ty.needs_drop(tcx, TypingEnv::fully_monomorphized()) =>
+            {
+                return false;
+            }
+            TerminatorKind::Call { func, target, .. } => {
+                if target.is_none() {
+                    continue;
+                }
+                let func_ty = func.ty(&body.local_decls, tcx);
+                if is_tls_root && depth == 0 && !matches!(func_ty.kind(), ty::FnDef(..)) {
+                    indirect_calls += 1;
+                    if indirect_calls > 1 {
+                        return false;
+                    }
+                    continue;
+                }
+                let Some(callee) = args_instance(tcx, body, func) else {
+                    return false;
+                };
+                if let Some(intrinsic) = tcx.intrinsic(callee.def_id()) {
+                    if matches!(
+                        intrinsic.name,
+                        ty::Intrinsic::Rustc(name)
+                            if super::solver::def_id_is_pure_intrinsic(tcx, callee.def_id())
+                                || name.as_str().starts_with("atomic_load")
+                                || name.as_str().starts_with("atomic_store")
+                    ) {
+                        continue;
+                    }
+                    return false;
+                }
+                if matches!(
+                    callee.def,
+                    ty::InstanceKind::LlvmIntrinsic(did)
+                        if super::solver::is_pure_llvm_intrinsic(tcx, did, callee)
+                )
+                {
+                    continue;
+                }
+                if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, drop_ty)) = callee.def {
+                    if drop_ty
+                        .is_some_and(|ty| ty.needs_drop(tcx, TypingEnv::fully_monomorphized()))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let target_callee = if let ty::InstanceKind::Shim(
+                    ty::ShimKind::ClosureOnce { closure, .. },
+                ) = callee.def
+                {
+                    let Some(ty::Closure(_, closure_args)) =
+                        callee.args.types().next().map(Ty::kind)
+                    else {
+                        return false;
+                    };
+                    Instance::new_raw(closure, closure_args)
+                } else if let ty::InstanceKind::Shim(ty::ShimKind::FnPtr(_, fn_ty)) = callee.def {
+                    let ty::FnDef(fn_def_id, fn_args) = fn_ty.kind() else {
+                        return false;
+                    };
+                    let Some(fn_args) = fn_args.no_bound_vars() else {
+                        return false;
+                    };
+                    let Ok(Some(resolved)) = Instance::try_resolve(
+                        tcx,
+                        TypingEnv::fully_monomorphized(),
+                        fn_def_id,
+                        fn_args,
+                    ) else {
+                        return false;
+                    };
+                    resolved
+                } else {
+                    callee
+                };
+                let target_def_id = target_callee.def_id();
+                if tcx.is_foreign_item(target_def_id)
+                    || preempt_root_kind(tcx, target_def_id).is_some()
+                    || is_preempt_runtime_attr(tcx, target_def_id)
+                    || rustc_middle::middle::preempt::is_preempt_boundary_attr(tcx, target_def_id)
+                    || has_preempt_uninstrumented_attr(tcx, target_def_id)
+                    || matches!(tcx.codegen_fn_attrs(target_def_id).inline, InlineAttr::Never)
+                    || !tcx.is_mir_available(target_def_id)
+                    || (!target_def_id.is_local() && !tcx.cross_crate_inlinable(target_def_id))
+                {
+                    return false;
+                }
+                let callee_body = super::solver::fully_monomorphized_body(tcx, target_callee);
+                if !body_is_pure_tls_leaf(
+                    tcx,
+                    target_callee,
+                    &callee_body,
+                    false,
+                    depth + 1,
+                    visited,
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn transfer_assignment<'tcx>(
@@ -561,6 +805,22 @@ fn transfer_assignment<'tcx>(
 
     let mut changed = false;
     changed |= propagate_rvalue_sets(tcx, env, rvalue, dst.local, state);
+    match rvalue {
+        Rvalue::Ref(_, _, place)
+        | Rvalue::Reborrow(_, _, place)
+        | Rvalue::RawPtr(_, place)
+        | Rvalue::CopyForDeref(place) => {
+            for target in state.place_sync_targets(*place, true) {
+                changed |= state.add_sync_target(dst.local, target);
+            }
+        }
+        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+            for target in state.operand_sync_targets(tcx, op) {
+                changed |= state.add_sync_target(dst.local, target);
+            }
+        }
+        _ => {}
+    }
     let dst_ty = dst.ty(body, tcx).ty;
     if matches!(dst_ty.kind(), ty::Ref(..) | ty::RawPtr(..)) {
         let source_is_ref = match rvalue {
@@ -645,6 +905,12 @@ fn transfer_assignment<'tcx>(
         && !is_ref_ptr_or_fn
         && place_is_preempt_value(tcx, env, body, dst, state)
         && place_is_preempt_guard_free(tcx, env, body, dst, state)
+    {
+        PointerOrigin::SafePrivate
+    } else if raw_origin == PointerOrigin::UnknownRaw
+        && !exposes_ptr
+        && place_is_preempt_guard_free(tcx, env, body, dst, state)
+        && !ty_can_carry_unknown_raw(tcx, env, dst_ty)
     {
         PointerOrigin::SafePrivate
     } else {
@@ -959,7 +1225,9 @@ fn transfer_call<'tcx>(
     } else if pointer_from_global_nonfreeze
         || (foreign_call
             && !is_rust_allocator
-            && (!destination_is_preempt_value || ty_contains_fn_ptr(destination_ty)))
+            && ((!destination_is_preempt_value
+                && ty_can_carry_unknown_raw(tcx, env, destination_ty))
+                || ty_contains_fn_ptr(destination_ty)))
     {
         PointerOrigin::UnknownRaw
     } else {
@@ -1003,7 +1271,9 @@ fn transfer_call<'tcx>(
         if preempt_root_kind(tcx, did) == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
             for arg in args.iter().skip(1) {
+                let arg_ty = arg.node.ty(&body.local_decls, tcx);
                 if !operand_is_preempt_value(tcx, env, body, &arg.node, state)
+                    && super::domains::ty_contains_ptr_or_ref(tcx, env, arg_ty)
                     && let Some(local) = arg.node.place().map(|place| place.local)
                 {
                     changed |= set_origin(state, local, PointerOrigin::Tls);
@@ -1217,22 +1487,63 @@ fn transfer_call<'tcx>(
 
     if let (Some(summary), Some(call_effect)) = (callee_summary, effect.as_mut()) {
         if let Some(flags) = atomic_flags {
+            let atomic_targets = args
+                .first()
+                .map(|arg| state.operand_sync_targets(tcx, &arg.node))
+                .unwrap_or_default();
             if flags.acquire && summary.return_obligation == ReturnObligation::None {
                 analysis.has_sync_acquire = true;
                 analysis.sync_acquire_blocks.insert(bb);
+                for target in &atomic_targets {
+                    if !analysis.sync_acquire_targets[bb].contains(target) {
+                        analysis.sync_acquire_targets[bb].push(*target);
+                    }
+                }
             }
             if flags.release {
                 analysis.has_sync_release = true;
                 analysis.sync_release_blocks.insert(bb);
+                for target in &atomic_targets {
+                    if !analysis.call_sync_release_targets[bb].contains(target) {
+                        analysis.call_sync_release_targets[bb].push(*target);
+                    }
+                }
             }
         } else {
-            if summary.has_sync_acquire && summary.return_obligation == ReturnObligation::None {
+            let needs_acq_targets =
+                summary.has_sync_acquire && summary.return_obligation == ReturnObligation::None;
+            let needs_rel_targets = summary.has_sync_release;
+            let mut call_targets = Vec::new();
+            if needs_acq_targets || needs_rel_targets {
+                for arg in args {
+                    let arg_ty = arg.node.ty(&body.local_decls, tcx);
+                    if !matches!(arg_ty.kind(), ty::Ref(..) | ty::RawPtr(..)) {
+                        continue;
+                    }
+                    for target in state.operand_sync_targets(tcx, &arg.node) {
+                        if !call_targets.contains(&target) {
+                            call_targets.push(target);
+                        }
+                    }
+                }
+            }
+            if needs_acq_targets {
                 analysis.has_sync_acquire = true;
                 analysis.sync_acquire_blocks.insert(bb);
+                for target in &call_targets {
+                    if !analysis.sync_acquire_targets[bb].contains(target) {
+                        analysis.sync_acquire_targets[bb].push(*target);
+                    }
+                }
             }
-            if summary.has_sync_release {
+            if needs_rel_targets {
                 analysis.has_sync_release = true;
                 analysis.sync_release_blocks.insert(bb);
+                for target in &call_targets {
+                    if !analysis.call_sync_release_targets[bb].contains(target) {
+                        analysis.call_sync_release_targets[bb].push(*target);
+                    }
+                }
             }
         }
         if summary.exposes_arg_addr
@@ -1318,8 +1629,8 @@ fn transfer_call<'tcx>(
             changed |= set_origin(state, local, PointerOrigin::Tls);
         }
         if call_effect.dest_gets_unknown_raw_origin
-            && (matches!(destination_ty.kind(), ty::Ref(..) | ty::RawPtr(..))
-                || !destination_is_preempt_value
+            && ((!destination_is_preempt_value && ty_can_carry_unknown_raw(tcx, env, destination_ty))
+                || matches!(destination_ty.kind(), ty::Ref(..) | ty::RawPtr(..))
                 || ty_contains_fn_ptr(destination_ty))
         {
             let local = destination
@@ -1622,6 +1933,9 @@ fn propagate_arg_to_return<'tcx>(
             if state.thread_id.contains(place.local) && state.thread_id.insert(destination.local) {
                 changed = true;
             }
+            for target in state.operand_sync_targets(tcx, &args[index].node) {
+                changed |= state.add_sync_target(destination.local, target);
+            }
             let arg_mask =
                 state.arg_dep_masks[destination.local] | state.arg_dep_masks[place.local];
             if arg_mask != state.arg_dep_masks[destination.local] {
@@ -1658,7 +1972,10 @@ fn propagate_arg_to_return<'tcx>(
             && destination_is_guard_free;
         if can_carry {
             let origin = state.operand_origin(tcx, env, &args[index].node);
-            if origin >= PointerOrigin::UnknownRaw {
+            if origin == PointerOrigin::Tls
+                || (origin == PointerOrigin::UnknownRaw
+                    && ty_can_carry_unknown_raw(tcx, env, destination_ty))
+            {
                 changed |= set_origin(state, destination.local, origin);
             }
             if !borrowed_guard_deref && state.operand_has_guard(tcx, env, body, &args[index].node) {

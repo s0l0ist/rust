@@ -14,7 +14,10 @@ use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use std::ops::Deref;
 
 use super::compose::{CallbackBoundaryKind, boundary_callback_arg_mask, compose_callback_into_boundary};
-use super::domains::{ptr_like_pointee, ty_contains_fn_ptr, ty_contains_ptr_or_ref, ty_is_send};
+use super::domains::{
+    ptr_like_pointee, ty_can_carry_unknown_raw, ty_contains_fn_ptr, ty_contains_ptr_or_ref,
+    ty_is_send,
+};
 use super::sync_locks::{atomic_intrinsic_ordering_flags, is_atomic_rmw};
 
 #[derive(Default)]
@@ -237,6 +240,9 @@ impl<'tcx> Solver<'tcx> {
                             };
                             let mut next_summary = self.summaries[instance];
                             if let Some(kind) = callback_kind {
+                                if kind == CallbackBoundaryKind::TlsRoot {
+                                    next_summary.is_section_protected_leaf = false;
+                                }
                                 for callee in callees {
                                     if let Some(callee_summary) = self.summaries.get(callee).copied()
                                     {
@@ -250,6 +256,21 @@ impl<'tcx> Solver<'tcx> {
                                             ),
                                         );
                                     }
+                                }
+                                if kind == CallbackBoundaryKind::TlsRoot
+                                    && next_summary.body_effect
+                                        == BodyEffect::SelfContainedDeferred
+                                    && next_summary.return_obligation == ReturnObligation::None
+                                    && self.tcx.is_mir_available(instance.def_id())
+                                {
+                                    let body = fully_monomorphized_body(self.tcx, *instance);
+                                    next_summary.is_section_protected_leaf =
+                                        super::analysis::is_section_protected_tls_leaf(
+                                            self.tcx,
+                                            *instance,
+                                            &body,
+                                            next_summary,
+                                        );
                                 }
                             } else {
                                 for callee in callees {
@@ -437,7 +458,17 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
         return &[];
     }
     if let Some(summary) = special_summary(tcx, instance) {
-        if summary.is_boundary
+        if matches!(
+            instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { .. }),
+            ))
+        ) {
+            // Collect the wrapped target callee so lowering distinguishes
+            // self-instrumented targets (post-call poison on Return) from
+            // RequiresCallerDeferral targets.
+        } else if summary.is_boundary
             || preempt_root_kind(tcx, instance.def_id())
                 == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
@@ -445,8 +476,9 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
             callees.sort_by_cached_key(|&callee| instance_sort_key(tcx, callee));
             callees.dedup();
             return tcx.arena.alloc_from_iter(callees);
+        } else {
+            return &[];
         }
-        return &[];
     }
     if !matches!(instance.def, ty::InstanceKind::Shim(_))
         && !tcx.is_mir_available(instance.def_id())
@@ -679,7 +711,9 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             let ret_ty = tcx
                 .instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx))
                 .output();
-            if !ret_ty.is_preempt_value(tcx, env) || ty_contains_fn_ptr(ret_ty) {
+            if (!ret_ty.is_preempt_value(tcx, env) && ty_can_carry_unknown_raw(tcx, env, ret_ty))
+                || ty_contains_fn_ptr(ret_ty)
+            {
                 summary.returns_unknown_raw = true;
             }
         }

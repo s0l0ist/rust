@@ -56,6 +56,7 @@ where
     ///
     /// # Safety
     /// The `self` reference must remain valid until the TLS destructor is run.
+    #[rustc_preempt_runtime]
     #[inline]
     pub unsafe fn get_or_init(&self, i: Option<&mut Option<T>>, f: impl FnOnce() -> T) -> *const T {
         if let State::Alive = self.state.get() {

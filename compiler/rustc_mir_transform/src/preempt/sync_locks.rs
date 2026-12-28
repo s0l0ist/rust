@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use rustc_abi::FieldIdx;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_index::bit_set::DenseBitSet;
@@ -5,6 +8,26 @@ use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 use rustc_span::{Spanned, sym};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SyncTargetBase {
+    Arg(u8),
+    Local(Local),
+    Static(DefId, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncTarget {
+    pub(crate) base: SyncTargetBase,
+    pub(crate) field: Option<FieldIdx>,
+}
+
+impl SyncTarget {
+    pub(crate) fn matches(self, other: Self) -> bool {
+        self.base == other.base
+            && (self.field.is_none() || other.field.is_none() || self.field == other.field)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AtomicOrderingFlags {
@@ -471,27 +494,13 @@ fn compute_sync_region_over_edges(
     acquire: &DenseBitSet<BasicBlock>,
     release: &DenseBitSet<BasicBlock>,
     unsafe_deref: &DenseBitSet<BasicBlock>,
+    paired_releases: &[(BasicBlock, BasicBlock)],
     output_ty_is_unit_or_bool: bool,
 ) -> SyncRegionResult {
     let mut deferred_blocks = DenseBitSet::new_empty(block_count);
     let mut self_contained_sync_section = false;
-    if acquire.is_empty() || unsafe_deref.is_empty() {
+    if acquire.is_empty() || (unsafe_deref.is_empty() && paired_releases.is_empty()) {
         return SyncRegionResult { deferred_blocks, self_contained_sync_section };
-    }
-
-    let mut reached_pure_release = false;
-    let mut forward = acquire.clone();
-    let mut stack: Vec<_> = acquire.iter().collect();
-    while let Some(block) = stack.pop() {
-        if release.contains(block) && !acquire.contains(block) {
-            reached_pure_release = true;
-            continue;
-        }
-        for &successor in &succs[block.index()] {
-            if !is_cleanup[successor.index()] && forward.insert(successor) {
-                stack.push(successor);
-            }
-        }
     }
 
     let mut predecessors = vec![Vec::new(); block_count];
@@ -500,24 +509,109 @@ fn compute_sync_region_over_edges(
             predecessors[to.index()].push(BasicBlock::from_usize(from));
         }
     }
-    let mut backward = unsafe_deref.clone();
-    let mut stack: Vec<_> = unsafe_deref.iter().collect();
-    while let Some(block) = stack.pop() {
-        for &predecessor in &predecessors[block.index()] {
-            if !is_cleanup[predecessor.index()]
-                && !(release.contains(predecessor) && !acquire.contains(predecessor))
-                && backward.insert(predecessor)
-            {
-                stack.push(predecessor);
+
+    if !unsafe_deref.is_empty() {
+        let mut reached_pure_release = false;
+        let mut forward = acquire.clone();
+        let mut stack: Vec<_> = acquire.iter().collect();
+        while let Some(block) = stack.pop() {
+            if release.contains(block) && !acquire.contains(block) {
+                reached_pure_release = true;
+                continue;
+            }
+            for &successor in &succs[block.index()] {
+                if !is_cleanup[successor.index()] && forward.insert(successor) {
+                    stack.push(successor);
+                }
+            }
+        }
+
+        let mut backward = unsafe_deref.clone();
+        let mut stack: Vec<_> = unsafe_deref.iter().collect();
+        while let Some(block) = stack.pop() {
+            for &predecessor in &predecessors[block.index()] {
+                if !is_cleanup[predecessor.index()]
+                    && !(release.contains(predecessor) && !acquire.contains(predecessor))
+                    && backward.insert(predecessor)
+                {
+                    stack.push(predecessor);
+                }
+            }
+        }
+
+        for block in 0..block_count {
+            let block = BasicBlock::from_usize(block);
+            if forward.contains(block) && backward.contains(block) {
+                deferred_blocks.insert(block);
+                if reached_pure_release && !output_ty_is_unit_or_bool {
+                    self_contained_sync_section = true;
+                }
             }
         }
     }
 
-    for block in 0..block_count {
-        let block = BasicBlock::from_usize(block);
-        if forward.contains(block) && backward.contains(block) {
-            deferred_blocks.insert(block);
-            if reached_pure_release && !output_ty_is_unit_or_bool {
+    if !paired_releases.is_empty() {
+        let mut releases_by_acquire: BTreeMap<BasicBlock, Vec<BasicBlock>> = BTreeMap::new();
+        for &(acq_bb, rel_bb) in paired_releases {
+            if acq_bb != rel_bb && !is_cleanup[acq_bb.index()] && !is_cleanup[rel_bb.index()] {
+                let entry = releases_by_acquire.entry(acq_bb).or_default();
+                if !entry.contains(&rel_bb) {
+                    entry.push(rel_bb);
+                }
+            }
+        }
+        for (acq_bb, rel_bbs) in releases_by_acquire {
+            let mut forward = DenseBitSet::new_empty(block_count);
+            forward.insert(acq_bb);
+            let mut stack = vec![acq_bb];
+            while let Some(block) = stack.pop() {
+                if block != acq_bb && release.contains(block) && !acquire.contains(block) {
+                    continue;
+                }
+                for &successor in &succs[block.index()] {
+                    if !is_cleanup[successor.index()] && forward.insert(successor) {
+                        stack.push(successor);
+                    }
+                }
+            }
+
+            let mut backward = DenseBitSet::new_empty(block_count);
+            let mut stack = Vec::new();
+            for &rel_bb in &rel_bbs {
+                if forward.contains(rel_bb) && backward.insert(rel_bb) {
+                    stack.push(rel_bb);
+                }
+            }
+            if stack.is_empty() {
+                continue;
+            }
+            while let Some(block) = stack.pop() {
+                for &predecessor in &predecessors[block.index()] {
+                    if is_cleanup[predecessor.index()] {
+                        continue;
+                    }
+                    if predecessor == acq_bb {
+                        backward.insert(predecessor);
+                        continue;
+                    }
+                    if release.contains(predecessor) && !acquire.contains(predecessor) {
+                        continue;
+                    }
+                    if backward.insert(predecessor) {
+                        stack.push(predecessor);
+                    }
+                }
+            }
+
+            let mut added_any = false;
+            for block in 0..block_count {
+                let block = BasicBlock::from_usize(block);
+                if forward.contains(block) && backward.contains(block) {
+                    deferred_blocks.insert(block);
+                    added_any = true;
+                }
+            }
+            if added_any && !output_ty_is_unit_or_bool {
                 self_contained_sync_section = true;
             }
         }
@@ -530,6 +624,7 @@ pub(crate) fn compute_sync_critical_section(
     sync_acquire_blocks: &DenseBitSet<BasicBlock>,
     sync_release_blocks: &DenseBitSet<BasicBlock>,
     unsafe_deref_blocks: &DenseBitSet<BasicBlock>,
+    paired_releases: &[(BasicBlock, BasicBlock)],
     output_ty_is_unit_or_bool: bool,
 ) -> SyncRegionResult {
     let is_cleanup: Vec<_> = body.basic_blocks.iter().map(|block| block.is_cleanup).collect();
@@ -545,6 +640,7 @@ pub(crate) fn compute_sync_critical_section(
         sync_acquire_blocks,
         sync_release_blocks,
         unsafe_deref_blocks,
+        paired_releases,
         output_ty_is_unit_or_bool,
     )
 }
@@ -646,9 +742,24 @@ mod tests {
         unsafe_deref: &[usize],
         output_ty_is_unit_or_bool: bool,
     ) -> SyncRegionResult {
+        region_with_pairs(succs, acquire, release, unsafe_deref, &[], output_ty_is_unit_or_bool)
+    }
+
+    fn region_with_pairs(
+        succs: &[&[usize]],
+        acquire: &[usize],
+        release: &[usize],
+        unsafe_deref: &[usize],
+        paired: &[(usize, usize)],
+        output_ty_is_unit_or_bool: bool,
+    ) -> SyncRegionResult {
         let edges: Vec<Vec<_>> = succs
             .iter()
             .map(|targets| targets.iter().map(|&target| BasicBlock::from_usize(target)).collect())
+            .collect();
+        let pairs: Vec<_> = paired
+            .iter()
+            .map(|&(a, r)| (BasicBlock::from_usize(a), BasicBlock::from_usize(r)))
             .collect();
         compute_sync_region_over_edges(
             edges.len(),
@@ -657,6 +768,7 @@ mod tests {
             &blocks(edges.len(), acquire),
             &blocks(edges.len(), release),
             &blocks(edges.len(), unsafe_deref),
+            &pairs,
             output_ty_is_unit_or_bool,
         )
     }
@@ -726,6 +838,79 @@ mod tests {
         let result = region(&[&[1], &[]], &[0], &[], &[], false);
         assert!(result.deferred_blocks.is_empty());
         assert!(!result.self_contained_sync_section);
+    }
+
+    #[test]
+    fn paired_acquire_release_defers_without_unsafe_deref() {
+        // Models `Arc::is_unique` and `mpmc::list::Channel::send`: acquire (0) -> mid (1) -> release (2) -> ret (3).
+        let result = region_with_pairs(
+            &[&[1, 3], &[2], &[3], &[]],
+            &[0],
+            &[2],
+            &[],
+            &[(0, 2)],
+            false,
+        );
+        assert_eq!(
+            result.deferred_blocks.iter().map(|block| block.index()).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(result.self_contained_sync_section);
+    }
+
+    #[test]
+    fn paired_acquire_release_retry_loop_excludes_wait_backedge() {
+        // Models `mpmc::array::Channel::send`: 0 (start_send) -> 1 (write) -> 3 (ret),
+        // 0 --false--> 2 (wait) -> 0.
+        let result = region_with_pairs(
+            &[&[1, 2], &[3], &[0], &[]],
+            &[0],
+            &[1],
+            &[],
+            &[(0, 1)],
+            false,
+        );
+        assert_eq!(
+            result.deferred_blocks.iter().map(|block| block.index()).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(result.self_contained_sync_section);
+    }
+
+    #[test]
+    fn sequential_paired_sections_keep_middle_loop_preemptible() {
+        // 0 (acq1) -> 1 (rel1) -> 2 (loop) -> 2/3 -> 3 (acq2) -> 4 (rel2) -> 5 (ret).
+        let result = region_with_pairs(
+            &[&[1], &[2], &[2, 3], &[4], &[5], &[]],
+            &[0, 3],
+            &[1, 4],
+            &[],
+            &[(0, 1), (0, 4), (3, 1), (3, 4)],
+            false,
+        );
+        assert_eq!(
+            result.deferred_blocks.iter().map(|block| block.index()).collect::<Vec<_>>(),
+            vec![0, 1, 3, 4]
+        );
+        assert!(result.self_contained_sync_section);
+    }
+
+    #[test]
+    fn paired_acquire_to_acqrel_callee_release_defers_both() {
+        // Models `mpmc::list::Channel::try_recv`: 0 (start_recv) -> 1 (read, both acq and rel) -> 2 (ret).
+        let result = region_with_pairs(
+            &[&[1, 2], &[2], &[]],
+            &[0, 1],
+            &[1],
+            &[],
+            &[(0, 1)],
+            false,
+        );
+        assert_eq!(
+            result.deferred_blocks.iter().map(|block| block.index()).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(result.self_contained_sync_section);
     }
 
     fn unreleased(

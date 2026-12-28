@@ -242,9 +242,12 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     let start_llbb = Bx::append_block(cx, llfn, "start");
     let mut start_bx = Bx::build(cx, start_llbb);
 
-    if tcx.sess.opts.unstable_opts.preempt_mode.emits_async_safepoints() {
+    if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
         let summary = rustc_middle::middle::preempt::lookup_codegen_summary(tcx, instance);
-        if summary.body_effect == BodyEffect::Preemptible
+        if summary.is_section_protected_leaf {
+            start_bx.mark_fn_preempt_section_leaf(llfn);
+        } else if tcx.sess.opts.unstable_opts.preempt_mode.emits_async_safepoints()
+            && summary.body_effect == BodyEffect::Preemptible
             && !summary.is_runtime_internal
             && !summary.is_boundary
             && !is_preempt_runtime_attr(tcx, instance.def_id())
