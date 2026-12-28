@@ -1,5 +1,5 @@
 use rustc_data_structures::fingerprint::Fingerprint;
-use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
@@ -8,7 +8,6 @@ use rustc_middle::middle::preempt::{
     BodyEffect, DeferralCauseKind, PreemptSummary, ReturnObligation, is_preempt_boundary_attr,
     is_preempt_runtime_attr, preempt_root_kind,
 };
-use rustc_middle::mono::MonoItem;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use std::ops::Deref;
@@ -19,13 +18,6 @@ use super::domains::{
     ty_is_send,
 };
 use super::sync_locks::{atomic_intrinsic_ordering_flags, is_atomic_rmw};
-
-#[derive(Default)]
-struct Node<'tcx> {
-    callees: Vec<Instance<'tcx>>,
-    body: Option<MaybeOwnedBody<'tcx>>,
-    base_summary: Option<PreemptSummary>,
-}
 
 enum MaybeOwnedBody<'tcx> {
     Borrowed(&'tcx Body<'tcx>),
@@ -43,336 +35,179 @@ impl<'tcx> Deref for MaybeOwnedBody<'tcx> {
     }
 }
 
-struct Solver<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    nodes: FxIndexMap<Instance<'tcx>, Node<'tcx>>,
-    summaries: FxHashMap<Instance<'tcx>, PreemptSummary>,
+fn instance_body<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> MaybeOwnedBody<'tcx> {
+    if instance.args.is_empty() {
+        MaybeOwnedBody::Borrowed(tcx.instance_mir(instance.def))
+    } else {
+        MaybeOwnedBody::Owned(fully_monomorphized_body(tcx, instance))
+    }
 }
 
-impl<'tcx> Solver<'tcx> {
-    fn build(&mut self, root: Instance<'tcx>) -> Option<PreemptSummary> {
-        if let Some(summary) = special_summary(self.tcx, root)
-            && !summary.is_boundary
-            && preempt_root_kind(self.tcx, root.def_id())
+fn leaf_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<PreemptSummary> {
+    if let Some(summary) = special_summary(tcx, instance) {
+        if !summary.is_boundary
+            && preempt_root_kind(tcx, instance.def_id())
                 != Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
-            self.summaries.insert(root, summary);
-            self.nodes.insert(root, Node { base_summary: Some(summary), ..Node::default() });
             return Some(summary);
         }
-        let root_refs_local = instance_references_crate(root, LOCAL_CRATE);
-        let root_only_stdlib = instance_only_references_stdlib(self.tcx, root);
-        let mut pending = vec![root];
-        while let Some(instance) = pending.pop() {
-            if self.nodes.contains_key(&instance) {
-                continue;
-            }
-            if let Some(summary) = special_summary(self.tcx, instance) {
-                self.summaries.insert(instance, summary);
-                let callees = self.tcx.preempt_direct_callees(instance).to_vec();
-                pending.extend(callees.iter().copied());
-                self.nodes.insert(
-                    instance,
-                    Node { callees, base_summary: Some(summary), ..Node::default() },
-                );
-                continue;
-            }
-            let direct_callees = self.tcx.preempt_direct_callees(instance);
-            if instance != root
-                && ((root_refs_local && !instance_references_crate(instance, LOCAL_CRATE))
-                    || (!root_refs_local
-                        && !root_only_stdlib
-                        && instance_only_references_stdlib(self.tcx, instance))
-                    || (instance.def_id().krate != root.def_id().krate
-                        && instance.def_id().krate != LOCAL_CRATE
-                        && !self
-                            .tcx
-                            .generics_of(instance.def_id())
-                            .requires_monomorphization(self.tcx))
-                    || direct_callees.is_empty()
-                    || (instance.def_id().krate != LOCAL_CRATE
-                        && direct_callees.iter().all(|&sub| {
-                            sub != root
-                                && (self.tcx.preempt_direct_callees(sub).is_empty()
-                                    || (root_refs_local
-                                        && !instance_references_crate(sub, LOCAL_CRATE))
-                                    || (!root_refs_local
-                                        && !root_only_stdlib
-                                        && instance_only_references_stdlib(self.tcx, sub)))
-                        }))
-                    )
-            {
-                let summary = self.tcx.preempt_mono_summary(instance);
-                self.summaries.insert(instance, summary);
-                self.nodes.insert(
-                    instance,
-                    Node { base_summary: Some(summary), ..Node::default() },
-                );
-                continue;
-            }
-            let def_id = instance.def_id();
-            if !matches!(instance.def, ty::InstanceKind::Shim(_))
-                && !self.tcx.is_mir_available(def_id)
-            {
-                let summary = if def_id.is_local() {
-                    PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata)
-                } else {
-                    self.tcx.preempt_export_summary(def_id)
-                };
-                self.summaries.insert(instance, summary);
-                self.nodes.insert(
-                    instance,
-                    Node { base_summary: Some(summary), ..Node::default() },
-                );
-                continue;
-            }
-            let body = if instance.args.is_empty() {
-                MaybeOwnedBody::Borrowed(self.tcx.instance_mir(instance.def))
-            } else {
-                MaybeOwnedBody::Owned(fully_monomorphized_body(self.tcx, instance))
-            };
-            let callees = direct_callees.to_vec();
-            pending.extend(callees.iter().copied());
-            self.nodes.insert(instance, Node { callees, body: Some(body), base_summary: None });
-        }
-        for instance in self.nodes.keys().copied().collect::<Vec<_>>() {
-            self.summaries.entry(instance).or_insert_with(PreemptSummary::preemptible);
-        }
+        return None;
+    }
+    let def_id = instance.def_id();
+    if !matches!(instance.def, ty::InstanceKind::Shim(_)) && !tcx.is_mir_available(def_id) {
+        return Some(if def_id.is_local() {
+            PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata)
+        } else {
+            tcx.preempt_export_summary(def_id)
+        });
+    }
+    None
+}
+
+fn callback_boundary_kind<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    base: PreemptSummary,
+) -> Option<CallbackBoundaryKind> {
+    if base.is_boundary {
+        Some(CallbackBoundaryKind::Trampoline)
+    } else if preempt_root_kind(tcx, instance.def_id())
+        == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
+    {
+        Some(CallbackBoundaryKind::TlsRoot)
+    } else {
         None
     }
+}
 
-    fn build_batch(&mut self, roots: Vec<Instance<'tcx>>) {
-        let mut pending = roots;
-        while let Some(instance) = pending.pop() {
-            if self.nodes.contains_key(&instance) {
-                continue;
-            }
-            if let Some(summary) = special_summary(self.tcx, instance) {
-                self.summaries.insert(instance, summary);
-                let callees = self.tcx.preempt_direct_callees(instance).to_vec();
-                pending.extend(callees.iter().copied());
-                self.nodes.insert(
-                    instance,
-                    Node { callees, base_summary: Some(summary), ..Node::default() },
-                );
-                continue;
-            }
-            let def_id = instance.def_id();
-            if !matches!(instance.def, ty::InstanceKind::Shim(_))
-                && !self.tcx.is_mir_available(def_id)
-            {
-                let summary = if def_id.is_local() {
-                    PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata)
-                } else {
-                    self.tcx.preempt_export_summary(def_id)
-                };
-                self.summaries.insert(instance, summary);
-                self.nodes.insert(
-                    instance,
-                    Node { base_summary: Some(summary), ..Node::default() },
-                );
-                continue;
-            }
-            let body = if instance.args.is_empty() {
-                MaybeOwnedBody::Borrowed(self.tcx.instance_mir(instance.def))
-            } else {
-                MaybeOwnedBody::Owned(fully_monomorphized_body(self.tcx, instance))
-            };
-            let callees = self.tcx.preempt_direct_callees(instance).to_vec();
-            pending.extend(callees.iter().copied());
-            self.nodes.insert(instance, Node { callees, body: Some(body), base_summary: None });
-        }
-        for instance in self.nodes.keys().copied().collect::<Vec<_>>() {
-            self.summaries.entry(instance).or_insert_with(PreemptSummary::preemptible);
+fn compose_callback_node<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    base: PreemptSummary,
+    current: PreemptSummary,
+    kind: CallbackBoundaryKind,
+    callees: &[Instance<'tcx>],
+    summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+) -> PreemptSummary {
+    let mut next = current;
+    if kind == CallbackBoundaryKind::TlsRoot {
+        next.is_section_protected_leaf = false;
+    }
+    for &callee in callees {
+        if let Some(callee_summary) = summaries.get(&callee).copied() {
+            next = compose_callback_into_boundary(
+                base,
+                next,
+                kind,
+                callee_summary,
+                boundary_callback_arg_mask(tcx, instance, callee),
+            );
         }
     }
+    next
+}
 
-    fn solve_all(&mut self) {
-        let mut index = FxHashMap::default();
-        let mut low = FxHashMap::default();
-        let mut stack = Vec::new();
-        let mut on_stack = FxHashSet::default();
-        let mut components = Vec::new();
-        let mut next = 0usize;
-        let mut ordered = self.nodes.keys().copied().collect::<Vec<_>>();
-        let tcx = self.tcx;
-        ordered.sort_by_cached_key(|&instance| instance_sort_key(tcx, instance));
-        for instance in ordered {
-            if !index.contains_key(&instance) {
-                self.strong_connect(
-                    instance,
-                    &mut next,
-                    &mut index,
-                    &mut low,
-                    &mut stack,
-                    &mut on_stack,
-                    &mut components,
-                );
-            }
+fn finalize_tls_root_leaf<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    mut summary: PreemptSummary,
+) -> PreemptSummary {
+    if summary.body_effect == BodyEffect::SelfContainedDeferred
+        && summary.return_obligation == ReturnObligation::None
+        && tcx.is_mir_available(instance.def_id())
+    {
+        let body = instance_body(tcx, instance);
+        summary.is_section_protected_leaf =
+            super::analysis::is_section_protected_tls_leaf(tcx, instance, &body, summary);
+    }
+    summary
+}
+
+fn discover_root_scc<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    root: Instance<'tcx>,
+    root_callees: &[Instance<'tcx>],
+) -> Option<Vec<Instance<'tcx>>> {
+    let root_refs_local = instance_references_crate(root, LOCAL_CRATE);
+    let root_only_stdlib = instance_only_references_stdlib(tcx, root);
+    let can_expand = |instance: Instance<'tcx>| -> bool {
+        if matches!(
+            instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { .. }),
+            ))
+        ) {
+            return false;
         }
-        for component in components {
-            let is_singleton_acyclic = component.len() == 1
-                && !self
-                    .nodes
-                    .get(&component[0])
-                    .is_some_and(|node| node.callees.contains(&component[0]));
-            let max_iters = if is_singleton_acyclic { 1 } else { 4 };
-            let mut changed = true;
-            for _ in 0..max_iters {
-                if !changed {
-                    break;
-                }
-                changed = false;
-                for instance in &component {
-                    let Some(body) = self.nodes.get(instance).and_then(|node| node.body.as_ref())
-                    else {
-                        if let Some(base) = self.nodes.get(instance).and_then(|node| node.base_summary)
-                        {
-                            let callees = &self.nodes[instance].callees;
-                            let callback_kind = if base.is_boundary {
-                                Some(CallbackBoundaryKind::Trampoline)
-                            } else if preempt_root_kind(self.tcx, instance.def_id())
-                                == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
-                            {
-                                Some(CallbackBoundaryKind::TlsRoot)
-                            } else {
-                                None
-                            };
-                            let mut next_summary = self.summaries[instance];
-                            if let Some(kind) = callback_kind {
-                                if kind == CallbackBoundaryKind::TlsRoot {
-                                    next_summary.is_section_protected_leaf = false;
-                                }
-                                for callee in callees {
-                                    if let Some(callee_summary) = self.summaries.get(callee).copied()
-                                    {
-                                        next_summary = compose_callback_into_boundary(
-                                            base,
-                                            next_summary,
-                                            kind,
-                                            callee_summary,
-                                            boundary_callback_arg_mask(
-                                                self.tcx, *instance, *callee,
-                                            ),
-                                        );
-                                    }
-                                }
-                                if kind == CallbackBoundaryKind::TlsRoot
-                                    && next_summary.body_effect
-                                        == BodyEffect::SelfContainedDeferred
-                                    && next_summary.return_obligation == ReturnObligation::None
-                                    && self.tcx.is_mir_available(instance.def_id())
-                                {
-                                    let body = fully_monomorphized_body(self.tcx, *instance);
-                                    next_summary.is_section_protected_leaf =
-                                        super::analysis::is_section_protected_tls_leaf(
-                                            self.tcx,
-                                            *instance,
-                                            &body,
-                                            next_summary,
-                                        );
-                                }
-                            } else {
-                                for callee in callees {
-                                    if self.summaries.get(callee).is_some_and(|summary| {
-                                        summary.return_obligation == ReturnObligation::Poison
-                                            || summary.escapes_arg_to_global
-                                    }) {
-                                        next_summary.return_obligation = ReturnObligation::Poison;
-                                        next_summary.primary_cause =
-                                            DeferralCauseKind::IndefiniteEscalation;
-                                    } else if self.summaries.get(callee).is_some_and(|summary| {
-                                        summary.exposes_arg_addr
-                                    }) && next_summary.return_obligation == ReturnObligation::None
-                                    {
-                                        next_summary.return_obligation =
-                                            ReturnObligation::TiedToReturn;
-                                        next_summary.primary_cause =
-                                            DeferralCauseKind::ThreadIdentity;
-                                    } else if self.summaries.get(callee).is_some_and(|summary| {
-                                        summary.returns_arg_addr
-                                    }) && next_summary.return_obligation == ReturnObligation::None
-                                    {
-                                        next_summary.return_obligation =
-                                            ReturnObligation::TiedToReturn;
-                                        next_summary.primary_cause = DeferralCauseKind::TlsRoot;
-                                    } else if let Some(summary) = self.summaries.get(callee)
-                                        && summary.return_obligation
-                                            == ReturnObligation::TiedToReturn
-                                        && next_summary.return_obligation
-                                            == ReturnObligation::None
-                                    {
-                                        next_summary.return_obligation =
-                                            ReturnObligation::TiedToReturn;
-                                        next_summary.primary_cause = summary.primary_cause;
-                                    } else if self.summaries.get(callee).is_some_and(|summary| {
-                                        summary.body_effect == BodyEffect::RequiresCallerDeferral
-                                            || summary.return_obligation
-                                                != ReturnObligation::None
-                                    }) && next_summary.return_obligation != ReturnObligation::Poison
-                                    {
-                                        next_summary.return_obligation =
-                                            ReturnObligation::TiedToArgs(2);
-                                    }
-                                }
-                            }
-                            if self.summaries.get(instance).copied() != Some(next_summary) {
-                                self.summaries.insert(*instance, next_summary);
-                                changed = true;
-                            }
-                        }
-                        continue;
-                    };
-                    let next = super::analysis::analyze_summary(
-                        self.tcx,
-                        *instance,
-                        body,
-                        &self.summaries,
-                    );
-                    if self.summaries.get(instance).copied() != Some(next) {
-                        self.summaries.insert(*instance, next);
-                        changed = true;
-                    }
-                }
-            }
-            if !is_singleton_acyclic && changed {
-                for instance in component {
-                    self.summaries.insert(
-                        instance,
-                        PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall),
-                    );
-                }
+        if root_refs_local && !instance_references_crate(instance, LOCAL_CRATE) {
+            return false;
+        }
+        if !root_refs_local && !root_only_stdlib && instance_only_references_stdlib(tcx, instance) {
+            return false;
+        }
+        true
+    };
+
+    let mut visited = FxHashSet::default();
+    let mut stack = Vec::new();
+    let mut root_in_cycle = false;
+    for &callee in root_callees {
+        if callee == root {
+            root_in_cycle = true;
+        } else if can_expand(callee) && visited.insert(callee) {
+            stack.push(callee);
+        }
+    }
+    while let Some(node) = stack.pop() {
+        for &callee in tcx.preempt_direct_callees(node) {
+            if callee == root {
+                root_in_cycle = true;
+            } else if can_expand(callee) && visited.insert(callee) {
+                stack.push(callee);
             }
         }
     }
-
-    fn solve(&mut self, root: Instance<'tcx>) -> PreemptSummary {
-        self.solve_all();
-        self.summaries.get(&root).copied().unwrap_or_else(|| {
-            PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata)
-        })
+    if !root_in_cycle {
+        return None;
     }
 
-    fn strong_connect(
-        &self,
+    // `root` lies on a cycle; run Tarjan SCC on the lightweight visited set
+    // to isolate only the strongly connected component containing `root`.
+    visited.insert(root);
+    let mut index = FxHashMap::default();
+    let mut low = FxHashMap::default();
+    let mut tarjan_stack = Vec::new();
+    let mut on_stack = FxHashSet::default();
+    let mut root_scc = None;
+    let mut next_idx = 0usize;
+
+    fn strong_connect<'tcx>(
+        tcx: TyCtxt<'tcx>,
         instance: Instance<'tcx>,
-        next: &mut usize,
+        root: Instance<'tcx>,
+        visited: &FxHashSet<Instance<'tcx>>,
+        next_idx: &mut usize,
         index: &mut FxHashMap<Instance<'tcx>, usize>,
         low: &mut FxHashMap<Instance<'tcx>, usize>,
         stack: &mut Vec<Instance<'tcx>>,
         on_stack: &mut FxHashSet<Instance<'tcx>>,
-        components: &mut Vec<Vec<Instance<'tcx>>>,
+        root_scc: &mut Option<Vec<Instance<'tcx>>>,
     ) {
-        let current = *next;
-        *next += 1;
+        let current = *next_idx;
+        *next_idx += 1;
         index.insert(instance, current);
         low.insert(instance, current);
         stack.push(instance);
         on_stack.insert(instance);
-        let callees = self.nodes.get(&instance).map_or_else(Vec::new, |node| node.callees.clone());
-        for callee in callees {
+        for &callee in tcx.preempt_direct_callees(instance) {
+            if !visited.contains(&callee) {
+                continue;
+            }
             if !index.contains_key(&callee) {
-                self.strong_connect(callee, next, index, low, stack, on_stack, components);
+                strong_connect(
+                    tcx, callee, root, visited, next_idx, index, low, stack, on_stack, root_scc,
+                );
                 let value = low[&instance].min(low[&callee]);
                 low.insert(instance, value);
             } else if on_stack.contains(&callee) {
@@ -382,17 +217,37 @@ impl<'tcx> Solver<'tcx> {
         }
         if low[&instance] == index[&instance] {
             let mut component = Vec::new();
+            let mut contains_root = false;
             loop {
                 let member = stack.pop().unwrap();
                 on_stack.remove(&member);
+                if member == root {
+                    contains_root = true;
+                }
                 component.push(member);
                 if member == instance {
                     break;
                 }
             }
-            components.push(component);
+            if contains_root {
+                *root_scc = Some(component);
+            }
         }
     }
+
+    strong_connect(
+        tcx,
+        root,
+        root,
+        &visited,
+        &mut next_idx,
+        &mut index,
+        &mut low,
+        &mut tarjan_stack,
+        &mut on_stack,
+        &mut root_scc,
+    );
+    root_scc
 }
 
 pub(crate) fn is_naked_fn(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
@@ -407,47 +262,120 @@ pub(crate) fn compute_preempt_mono_summary<'tcx>(
     if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
         return PreemptSummary::preemptible();
     }
-    let mut solver = Solver { tcx, nodes: FxIndexMap::default(), summaries: FxHashMap::default() };
-    if let Some(summary) = solver.build(root) {
+    if let Some(summary) = leaf_summary(tcx, root) {
         return summary;
     }
-    solver.solve(root)
-}
-
-pub(crate) fn compute_preempt_codegen_summaries<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    _key: (),
-) -> &'tcx [(Fingerprint, Instance<'tcx>, PreemptSummary)] {
-    if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
-        return &[];
+    let root_callees = tcx.preempt_direct_callees(root);
+    if root_callees.is_empty() {
+        if let Some(base) = special_summary(tcx, root) {
+            if callback_boundary_kind(tcx, root, base) == Some(CallbackBoundaryKind::TlsRoot) {
+                return finalize_tls_root_leaf(tcx, root, base);
+            }
+            return base;
+        }
+        let body = instance_body(tcx, root);
+        return super::analysis::analyze_summary(tcx, root, &body, &FxHashMap::default());
     }
-    let partitions = tcx.collect_and_partition_mono_items(());
-    let mut roots = Vec::new();
-    for cgu in partitions.codegen_units {
-        for (mono_item, _) in cgu.items() {
-            if let MonoItem::Fn(instance) = *mono_item {
-                roots.push(instance);
+
+    let Some(mut component) = discover_root_scc(tcx, root, root_callees) else {
+        // Acyclic singleton SCC: delegate every direct callee to the cached
+        // `preempt_mono_summary` query and analyze `root` once.
+        let mut summaries =
+            FxHashMap::with_capacity_and_hasher(root_callees.len(), Default::default());
+        for &callee in root_callees {
+            summaries.insert(callee, tcx.preempt_mono_summary(callee));
+        }
+        if let Some(base) = special_summary(tcx, root)
+            && let Some(kind) = callback_boundary_kind(tcx, root, base)
+        {
+            let mut summary =
+                compose_callback_node(tcx, root, base, base, kind, root_callees, &summaries);
+            if kind == CallbackBoundaryKind::TlsRoot {
+                summary = finalize_tls_root_leaf(tcx, root, summary);
+            }
+            return summary;
+        }
+        let body = instance_body(tcx, root);
+        return super::analysis::analyze_summary(tcx, root, &body, &summaries);
+    };
+
+    // Cyclic SCC containing `root`: resolve all callees outside the SCC via
+    // the cached query and iterate only over the SCC members.
+    component.sort_by_cached_key(|&instance| instance_sort_key(tcx, instance));
+    let in_scc: FxHashSet<_> = component.iter().copied().collect();
+    let mut summaries = FxHashMap::default();
+    let mut member_data = Vec::with_capacity(component.len());
+    for &member in &component {
+        let callees = tcx.preempt_direct_callees(member);
+        for &callee in callees {
+            if !in_scc.contains(&callee) {
+                summaries.entry(callee).or_insert_with(|| tcx.preempt_mono_summary(callee));
+            }
+        }
+        if let Some(base) = special_summary(tcx, member) {
+            summaries.insert(member, base);
+            let kind = callback_boundary_kind(tcx, member, base);
+            member_data.push((member, callees, None, Some((base, kind))));
+        } else {
+            summaries.insert(member, PreemptSummary::preemptible());
+            member_data.push((member, callees, Some(instance_body(tcx, member)), None));
+        }
+    }
+
+    let mut changed = true;
+    for _ in 0..4 {
+        if !changed {
+            break;
+        }
+        changed = false;
+        for (member, callees, body, boundary) in &member_data {
+            let next = if let Some(body) = body {
+                super::analysis::analyze_summary(tcx, *member, body, &summaries)
+            } else if let Some((base, Some(kind))) = *boundary {
+                compose_callback_node(
+                    tcx,
+                    *member,
+                    base,
+                    summaries[member],
+                    kind,
+                    callees,
+                    &summaries,
+                )
+            } else {
+                summaries[member]
+            };
+            if summaries.get(member).copied() != Some(next) {
+                summaries.insert(*member, next);
+                changed = true;
             }
         }
     }
-    roots.sort_by_cached_key(|&instance| instance_sort_key(tcx, instance));
-    roots.dedup();
-    let mut solver = Solver { tcx, nodes: FxIndexMap::default(), summaries: FxHashMap::default() };
-    solver.build_batch(roots);
-    solver.solve_all();
-    let mut entries = solver
-        .nodes
-        .keys()
-        .filter_map(|&instance| {
-            solver
-                .summaries
-                .get(&instance)
-                .copied()
-                .map(|summary| (instance_sort_key(tcx, instance), instance, summary))
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|&(key, _, _)| key);
-    tcx.arena.alloc_from_iter(entries)
+    if changed {
+        for &member in &component {
+            summaries.insert(
+                member,
+                PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall),
+            );
+        }
+    } else {
+        for (member, _, _, boundary) in &member_data {
+            if let Some((_, Some(CallbackBoundaryKind::TlsRoot))) = *boundary {
+                let finalized = finalize_tls_root_leaf(tcx, *member, summaries[member]);
+                summaries.insert(*member, finalized);
+            }
+        }
+    }
+    summaries
+        .get(&root)
+        .copied()
+        .unwrap_or_else(|| PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata))
+}
+
+pub(crate) fn compute_preempt_codegen_summaries<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    _key: (),
+) -> &'tcx [(Fingerprint, Instance<'tcx>, PreemptSummary)] {
+    &[]
 }
 
 pub(crate) fn compute_preempt_direct_callees<'tcx>(

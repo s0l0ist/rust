@@ -29,20 +29,6 @@ pub fn lookup_codegen_summary<'tcx>(
     if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
         return PreemptSummary::preemptible();
     }
-    let summaries = tcx.preempt_codegen_summaries(());
-    let key = instance_stable_key(tcx, instance);
-    if let Ok(idx) = summaries.binary_search_by_key(&key, |&(k, _, _)| k) {
-        let mut i = idx;
-        while i > 0 && summaries[i - 1].0 == key {
-            i -= 1;
-        }
-        while i < summaries.len() && summaries[i].0 == key {
-            if summaries[i].1 == instance {
-                return summaries[i].2;
-            }
-            i += 1;
-        }
-    }
     tcx.preempt_mono_summary(instance)
 }
 

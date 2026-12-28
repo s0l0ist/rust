@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use rustc_data_structures::fx::FxHashSet;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
@@ -7,8 +9,14 @@ use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_trait_selection::infer::TyCtxtInferExt as _;
 use rustc_trait_selection::traits;
 use rustc_span::{Spanned, sym};
-
 use super::sync_locks::{SyncTarget, SyncTargetBase};
+
+const FLAG_GUARD_FREE_KNOWN: u8 = 1 << 0;
+const FLAG_GUARD_FREE_VAL: u8 = 1 << 1;
+const FLAG_PREEMPT_VALUE_KNOWN: u8 = 1 << 2;
+const FLAG_PREEMPT_VALUE_VAL: u8 = 1 << 3;
+const FLAG_NEEDS_DROP_KNOWN: u8 = 1 << 4;
+const FLAG_NEEDS_DROP_VAL: u8 = 1 << 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PointerOrigin {
@@ -19,9 +27,7 @@ pub(crate) enum PointerOrigin {
 
 pub(crate) struct AbstractState {
     pub(crate) ptr_origin: IndexVec<Local, PointerOrigin>,
-    local_guard_free: DenseBitSet<Local>,
-    local_preempt_value: DenseBitSet<Local>,
-    local_needs_drop: DenseBitSet<Local>,
+    local_ty_flags: IndexVec<Local, Cell<u8>>,
     pub(crate) guard_owned: DenseBitSet<Local>,
     pub(crate) thread_id: DenseBitSet<Local>,
     pub(crate) exposed_arg_addr: DenseBitSet<Local>,
@@ -33,7 +39,6 @@ pub(crate) struct AbstractState {
     pub(crate) global_mut_static_locals: DenseBitSet<Local>,
     pub(crate) mut_ref_target: IndexVec<Local, Option<Local>>,
     pub(crate) closure_upvars: IndexVec<Local, Vec<Local>>,
-    pub(crate) sync_targets: IndexVec<Local, Vec<SyncTarget>>,
 }
 
 impl AbstractState {
@@ -51,9 +56,7 @@ impl AbstractState {
         };
         let mut state = Self {
             ptr_origin: IndexVec::from_elem_n(PointerOrigin::SafePrivate, local_count),
-            local_guard_free: DenseBitSet::new_empty(local_count),
-            local_preempt_value: DenseBitSet::new_empty(local_count),
-            local_needs_drop: DenseBitSet::new_empty(local_count),
+            local_ty_flags: IndexVec::from_elem_n(Cell::new(0u8), local_count),
             guard_owned: DenseBitSet::new_empty(local_count),
             thread_id: DenseBitSet::new_empty(local_count),
             exposed_arg_addr: DenseBitSet::new_empty(local_count),
@@ -65,19 +68,9 @@ impl AbstractState {
             global_mut_static_locals: DenseBitSet::new_empty(local_count),
             mut_ref_target: IndexVec::from_elem_n(None, local_count),
             closure_upvars: IndexVec::from_elem_n(Vec::new(), local_count),
-            sync_targets: IndexVec::from_elem_n(Vec::new(), local_count),
         };
 
         for (local, decl) in body.local_decls.iter_enumerated() {
-            if decl.ty.is_preempt_guard_free(tcx, env) {
-                state.local_guard_free.insert(local);
-            }
-            if decl.ty.is_preempt_value(tcx, env) {
-                state.local_preempt_value.insert(local);
-            }
-            if decl.ty.needs_drop(tcx, env) {
-                state.local_needs_drop.insert(local);
-            }
             if let ClearCrossCrate::Set(info) = &decl.local_info
                 && let LocalInfo::StaticRef { def_id, is_thread_local } = **info
             {
@@ -85,8 +78,6 @@ impl AbstractState {
                     state.ptr_origin[local] = PointerOrigin::Tls;
                 } else {
                     state.global_static_locals.insert(local);
-                    state.sync_targets[local]
-                        .push(SyncTarget { base: SyncTargetBase::Static(def_id, 0), field: None });
                     if tcx.is_mutable_static(def_id) {
                         state.global_mut_static_locals.insert(local);
                         state.ptr_origin[local] = PointerOrigin::UnknownRaw;
@@ -103,7 +94,7 @@ impl AbstractState {
                 PointerOrigin::SafePrivate
             };
             state.arg_derived.insert(local);
-            if !state.local_guard_free.contains(local) && !matches!(ty.kind(), ty::Ref(..)) {
+            if !matches!(ty.kind(), ty::Ref(..)) && !state.local_is_guard_free(tcx, env, body, local) {
                 state.guard_owned.insert(local);
             }
             if ty_is_std_thread_id(tcx, ty) {
@@ -114,74 +105,63 @@ impl AbstractState {
             }
             if idx < 64 {
                 state.arg_dep_masks[local] = 1u64 << idx;
-                state.sync_targets[local]
-                    .push(SyncTarget { base: SyncTargetBase::Arg(idx as u8), field: None });
             }
         }
         state
     }
 
-    pub(crate) fn add_sync_target(&mut self, local: Local, target: SyncTarget) -> bool {
-        let targets = &mut self.sync_targets[local];
-        if targets.len() >= 4 || targets.contains(&target) {
-            return false;
-        }
-        targets.push(target);
-        true
-    }
-
-    pub(crate) fn place_sync_targets(
-        &self,
-        place: Place<'_>,
-        treat_local_as_base: bool,
-    ) -> Vec<SyncTarget> {
-        let first_field = place.projection.iter().find_map(|elem| match elem {
-            ProjectionElem::Field(field, _) => Some(field),
-            _ => None,
-        });
-        let existing = &self.sync_targets[place.local];
-        if !existing.is_empty() {
-            existing
-                .iter()
-                .map(|target| SyncTarget {
-                    base: target.base,
-                    field: target.field.or(first_field),
-                })
-                .collect()
-        } else if treat_local_as_base {
-            vec![SyncTarget { base: SyncTargetBase::Local(place.local), field: first_field }]
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(crate) fn operand_sync_targets<'tcx>(
+    #[inline]
+    pub(crate) fn local_is_guard_free<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
-        operand: &Operand<'tcx>,
-    ) -> Vec<SyncTarget> {
-        match operand {
-            Operand::Copy(place) | Operand::Move(place) => self.place_sync_targets(*place, false),
-            Operand::Constant(constant) => constant_global_static_target(tcx, constant)
-                .filter(|&(def_id, _)| !tcx.is_thread_local_static(def_id))
-                .map(|(def_id, offset)| {
-                    vec![SyncTarget { base: SyncTargetBase::Static(def_id, offset), field: None }]
-                })
-                .unwrap_or_default(),
-            Operand::RuntimeChecks(_) => Vec::new(),
+        env: TypingEnv<'tcx>,
+        body: &Body<'tcx>,
+        local: Local,
+    ) -> bool {
+        let flags = self.local_ty_flags[local].get();
+        if flags & FLAG_GUARD_FREE_KNOWN != 0 {
+            return flags & FLAG_GUARD_FREE_VAL != 0;
         }
+        let val = body.local_decls[local].ty.is_preempt_guard_free(tcx, env);
+        self.local_ty_flags[local]
+            .set(flags | FLAG_GUARD_FREE_KNOWN | if val { FLAG_GUARD_FREE_VAL } else { 0 });
+        val
     }
 
-    pub(crate) fn local_is_guard_free(&self, local: Local) -> bool {
-        self.local_guard_free.contains(local)
+    #[inline]
+    pub(crate) fn local_is_preempt_value<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        env: TypingEnv<'tcx>,
+        body: &Body<'tcx>,
+        local: Local,
+    ) -> bool {
+        let flags = self.local_ty_flags[local].get();
+        if flags & FLAG_PREEMPT_VALUE_KNOWN != 0 {
+            return flags & FLAG_PREEMPT_VALUE_VAL != 0;
+        }
+        let val = body.local_decls[local].ty.is_preempt_value(tcx, env);
+        self.local_ty_flags[local]
+            .set(flags | FLAG_PREEMPT_VALUE_KNOWN | if val { FLAG_PREEMPT_VALUE_VAL } else { 0 });
+        val
     }
 
-    pub(crate) fn local_is_preempt_value(&self, local: Local) -> bool {
-        self.local_preempt_value.contains(local)
-    }
-
-    pub(crate) fn local_needs_drop(&self, local: Local) -> bool {
-        self.local_needs_drop.contains(local)
+    #[inline]
+    pub(crate) fn local_needs_drop<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        env: TypingEnv<'tcx>,
+        body: &Body<'tcx>,
+        local: Local,
+    ) -> bool {
+        let flags = self.local_ty_flags[local].get();
+        if flags & FLAG_NEEDS_DROP_KNOWN != 0 {
+            return flags & FLAG_NEEDS_DROP_VAL != 0;
+        }
+        let val = body.local_decls[local].ty.needs_drop(tcx, env);
+        self.local_ty_flags[local]
+            .set(flags | FLAG_NEEDS_DROP_KNOWN | if val { FLAG_NEEDS_DROP_VAL } else { 0 });
+        val
     }
 
     pub(crate) fn place_has_guard<'tcx>(
@@ -200,7 +180,7 @@ impl AbstractState {
                 let has_deref = place.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref));
                 let is_guard_arg = place.local.index() >= 1
                     && place.local.index() <= body.arg_count
-                    && !self.local_is_guard_free(place.local);
+                    && !self.local_is_guard_free(tcx, env, body, place.local);
                 if has_deref || is_guard_arg {
                     return false;
                 }
@@ -576,26 +556,62 @@ pub(crate) fn ty_owns_dyn<'tcx>(
     false
 }
 
+#[inline]
 pub(crate) fn ty_contains_fn_ptr<'tcx>(ty: Ty<'tcx>) -> bool {
-    let mut pending = vec![ty];
-    let mut steps = 0usize;
-    while let Some(cur) = pending.pop() {
-        steps += 1;
-        if steps > 64 {
-            return false;
-        }
-        match cur.kind() {
-            ty::FnPtr(..) => return true,
+    fn walk<'tcx>(ty: Ty<'tcx>, budget: &mut usize) -> bool {
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Never
+            | ty::FnDef(..)
+            | ty::Foreign(_)
+            | ty::Param(_)
+            | ty::Error(_) => false,
+            ty::FnPtr(..) => true,
             ty::Ref(_, inner, _)
             | ty::RawPtr(inner, _)
             | ty::Slice(inner)
-            | ty::Array(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(_, args) => pending.extend(args.types()),
-            _ => {}
+            | ty::Array(inner, _)
+            | ty::Pat(inner, _) => {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                walk(inner, budget)
+            }
+            ty::Tuple(elems) => {
+                for elem in elems.iter() {
+                    if *budget == 0 {
+                        return false;
+                    }
+                    *budget -= 1;
+                    if walk(elem, budget) {
+                        return true;
+                    }
+                }
+                false
+            }
+            ty::Adt(_, args) => {
+                for elem in args.types() {
+                    if *budget == 0 {
+                        return false;
+                    }
+                    *budget -= 1;
+                    if walk(elem, budget) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
         }
     }
-    false
+    let mut budget = 64usize;
+    walk(ty, &mut budget)
 }
 
 pub(crate) fn ty_can_carry_unknown_raw<'tcx>(
@@ -1042,7 +1058,7 @@ pub(crate) fn operand_is_global_static<'tcx>(
     }
 }
 
-fn constant_global_static_target<'tcx>(
+pub(crate) fn constant_global_static_target<'tcx>(
     tcx: TyCtxt<'tcx>,
     constant: &ConstOperand<'tcx>,
 ) -> Option<(rustc_hir::def_id::DefId, u64)> {
@@ -1227,5 +1243,91 @@ mod tests {
         assert!(PointerOrigin::SafePrivate < PointerOrigin::UnknownRaw);
         assert!(PointerOrigin::UnknownRaw < PointerOrigin::Tls);
         assert_eq!(PointerOrigin::Tls.max(PointerOrigin::SafePrivate), PointerOrigin::Tls);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SyncTargetSet {
+    items: [Option<SyncTarget>; 4],
+    len: u8,
+}
+
+impl SyncTargetSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = SyncTarget> + '_ {
+        self.items[..usize::from(self.len)].iter().flatten().copied()
+    }
+
+    pub(crate) fn insert(&mut self, target: SyncTarget) -> bool {
+        let len = usize::from(self.len);
+        if len >= 4 {
+            return false;
+        }
+        for slot in &self.items[..len] {
+            if *slot == Some(target) {
+                return false;
+            }
+        }
+        self.items[len] = Some(target);
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn matches_any(&self, other: &Self) -> bool {
+        for a in self.iter() {
+            for b in other.iter() {
+                if a.matches(b) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn place_sync_targets(
+    local_targets: &IndexVec<Local, SyncTargetSet>,
+    place: Place<'_>,
+    treat_local_as_base: bool,
+) -> SyncTargetSet {
+    let first_field = place.projection.iter().find_map(|elem| match elem {
+        ProjectionElem::Field(field, _) => Some(field),
+        _ => None,
+    });
+    let mut out = SyncTargetSet::default();
+    let existing = local_targets[place.local];
+    if !existing.is_empty() {
+        for target in existing.iter() {
+            out.insert(SyncTarget { base: target.base, field: target.field.or(first_field) });
+        }
+    } else if treat_local_as_base {
+        out.insert(SyncTarget { base: SyncTargetBase::Local(place.local), field: first_field });
+    }
+    out
+}
+
+pub(crate) fn operand_sync_targets<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_targets: &IndexVec<Local, SyncTargetSet>,
+    operand: &Operand<'tcx>,
+) -> SyncTargetSet {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place_sync_targets(local_targets, *place, false),
+        Operand::Constant(constant) => {
+            let mut out = SyncTargetSet::default();
+            if let Some((def_id, offset)) = constant_global_static_target(tcx, constant)
+                && !tcx.is_thread_local_static(def_id)
+            {
+                out.insert(SyncTarget {
+                    base: SyncTargetBase::Static(def_id, offset),
+                    field: None,
+                });
+            }
+            out
+        }
+        Operand::RuntimeChecks(_) => SyncTargetSet::default(),
     }
 }
