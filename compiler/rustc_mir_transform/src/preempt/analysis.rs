@@ -21,8 +21,10 @@ use super::domains::{
 };
 pub(crate) use super::solver::{fully_monomorphized_body, is_naked_fn};
 use super::sync_locks::{
-    SyncTarget, SyncTargetBase, call_atomic_ordering_flags, compute_sync_critical_section,
-    has_unreleased_acquire_reaching_return, output_ty_looks_like_sync_guard,
+    SyncTarget, SyncTargetBase, acquire_reaches_without_release, call_atomic_ordering_flags,
+    compute_sync_critical_section, has_unreleased_acquire_reaching_return,
+    output_ty_looks_like_sync_guard, ty_is_excluded_refcount_wrapper,
+    ty_looks_like_sync_guard_with_extra_roots,
 };
 
 macro_rules! mark_local {
@@ -96,6 +98,7 @@ struct AnalysisState {
     sync_acquire_blocks: DenseBitSet<BasicBlock>,
     sync_release_blocks: DenseBitSet<BasicBlock>,
     call_sync_release_blocks: DenseBitSet<BasicBlock>,
+    drop_sync_release_blocks: DenseBitSet<BasicBlock>,
     unsafe_deref_blocks: DenseBitSet<BasicBlock>,
     has_sync_acquire: bool,
     has_sync_release: bool,
@@ -151,6 +154,7 @@ impl AnalysisState {
             sync_acquire_blocks: DenseBitSet::new_empty(blocks),
             sync_release_blocks: DenseBitSet::new_empty(blocks),
             call_sync_release_blocks: DenseBitSet::new_empty(blocks),
+            drop_sync_release_blocks: DenseBitSet::new_empty(blocks),
             unsafe_deref_blocks: DenseBitSet::new_empty(blocks),
             has_sync_acquire: summaries
                 .get(&instance)
@@ -297,36 +301,13 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         }
     }
 
-    for _ in 0..body.local_decls.len().saturating_add(1) {
-        let mut changed = false;
-        for (bb, block) in body.basic_blocks.iter_enumerated() {
-            for (stmt_idx, statement) in block.statements.iter().enumerate() {
-                if let StatementKind::Assign(assign) = &statement.kind {
-                    let (dst, rvalue) = &**assign;
-                    changed |= transfer_assignment(
-                        tcx,
-                        env,
-                        body,
-                        bb,
-                        stmt_idx,
-                        statement.source_info.span,
-                        *dst,
-                        rvalue,
-                        &mut analysis,
-                    );
-                } else if let StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(
-                    copy,
-                )) = &statement.kind
-                {
-                    changed |= transfer_copy_nonoverlapping(tcx, env, body, copy, &mut analysis);
-                }
-            }
-            changed |= transfer_terminator(tcx, env, body, bb, block, summaries, &mut analysis);
-        }
-        if !changed {
-            break;
-        }
-    }
+    propagate_body_fixed_point(tcx, env, body, summaries, &mut analysis);
+
+    let paired_releases = if analysis.sync_acquire_blocks.is_empty() {
+        Vec::new()
+    } else {
+        analyze_sync_targets_and_guards(tcx, env, body, summaries, &mut analysis)
+    };
 
     mark_live_obligations(body, &mut analysis);
     mark_thread_id_branches(body, &mut analysis);
@@ -336,6 +317,7 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
             body,
             &analysis.sync_acquire_blocks,
             &analysis.sync_release_blocks,
+            &paired_releases,
         );
     let sync_returns_guard = has_unreleased_sync_acquire
         && (!analysis.domains.local_is_guard_free(tcx, env, body, RETURN_PLACE)
@@ -370,20 +352,6 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     if sync_returns_guard {
         analysis.body_cause = DeferralCauseKind::SpinOrBlockingSync;
     }
-
-    let paired_releases = if !analysis.sync_acquire_blocks.is_empty()
-        && !analysis.call_sync_release_blocks.is_empty()
-    {
-        compute_paired_sync_releases(
-            tcx,
-            body,
-            summaries,
-            &analysis.sync_acquire_blocks,
-            &analysis.call_sync_release_blocks,
-        )
-    } else {
-        Vec::new()
-    };
 
     let sync_region = compute_sync_critical_section(
         body,
@@ -515,12 +483,51 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     }
 }
 
-fn compute_paired_sync_releases<'tcx>(
+fn propagate_body_fixed_point<'tcx>(
     tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
     body: &Body<'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    sync_acquire_blocks: &DenseBitSet<BasicBlock>,
-    call_sync_release_blocks: &DenseBitSet<BasicBlock>,
+    analysis: &mut AnalysisState,
+) {
+    for _ in 0..body.local_decls.len().saturating_add(1) {
+        let mut changed = false;
+        for (bb, block) in body.basic_blocks.iter_enumerated() {
+            for (stmt_idx, statement) in block.statements.iter().enumerate() {
+                if let StatementKind::Assign(assign) = &statement.kind {
+                    let (dst, rvalue) = &**assign;
+                    changed |= transfer_assignment(
+                        tcx,
+                        env,
+                        body,
+                        bb,
+                        stmt_idx,
+                        statement.source_info.span,
+                        *dst,
+                        rvalue,
+                        analysis,
+                    );
+                } else if let StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(
+                    copy,
+                )) = &statement.kind
+                {
+                    changed |= transfer_copy_nonoverlapping(tcx, env, body, copy, analysis);
+                }
+            }
+            changed |= transfer_terminator(tcx, env, body, bb, block, summaries, analysis);
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn analyze_sync_targets_and_guards<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+    analysis: &mut AnalysisState,
 ) -> Vec<(BasicBlock, BasicBlock)> {
     let local_count = body.local_decls.len();
     let mut local_targets = IndexVec::from_elem_n(SyncTargetSet::default(), local_count);
@@ -539,7 +546,7 @@ fn compute_paired_sync_releases<'tcx>(
         }
     }
 
-    for _ in 0..local_count.min(16).saturating_add(1) {
+    for _ in 0..local_count.saturating_add(1) {
         let mut changed = false;
         for block in body.basic_blocks.iter() {
             for statement in &block.statements {
@@ -555,11 +562,17 @@ fn compute_paired_sync_releases<'tcx>(
                     Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
                         operand_sync_targets(tcx, &local_targets, op)
                     }
+                    Rvalue::Aggregate(_, operands) => {
+                        for operand in operands {
+                            let operand_targets =
+                                operand_sync_targets(tcx, &local_targets, operand);
+                            changed |= local_targets[dst.local].extend(&operand_targets);
+                        }
+                        continue;
+                    }
                     _ => SyncTargetSet::default(),
                 };
-                for target in propagated.iter() {
-                    changed |= local_targets[dst.local].insert(target);
-                }
+                changed |= local_targets[dst.local].extend(&propagated);
             }
             if let TerminatorKind::Call { func, args, destination, .. } = &block.terminator.kind {
                 let func_ty = func.ty(&body.local_decls, tcx);
@@ -580,9 +593,7 @@ fn compute_paired_sync_releases<'tcx>(
                             continue;
                         }
                         let propagated = operand_sync_targets(tcx, &local_targets, &args[index].node);
-                        for target in propagated.iter() {
-                            changed |= local_targets[destination.local].insert(target);
-                        }
+                        changed |= local_targets[destination.local].extend(&propagated);
                     }
                 }
             }
@@ -624,31 +635,152 @@ fn compute_paired_sync_releases<'tcx>(
     };
 
     let mut acq_entries = Vec::new();
-    for acq_bb in sync_acquire_blocks.iter() {
+    for acq_bb in analysis.sync_acquire_blocks.iter() {
         let targets = block_targets(acq_bb);
         if !targets.is_empty() {
             acq_entries.push((acq_bb, targets));
         }
     }
-    if acq_entries.is_empty() {
-        return Vec::new();
+    let mut rel_blocks = analysis.call_sync_release_blocks.clone();
+    rel_blocks.union(&analysis.drop_sync_release_blocks);
+    let mut rel_targets = IndexVec::from_elem_n(SyncTargetSet::default(), body.basic_blocks.len());
+    for rel_bb in analysis.call_sync_release_blocks.iter() {
+        rel_targets[rel_bb] = block_targets(rel_bb);
     }
-    let mut rel_entries = Vec::new();
-    for rel_bb in call_sync_release_blocks.iter() {
-        let targets = block_targets(rel_bb);
-        if !targets.is_empty() {
-            rel_entries.push((rel_bb, targets));
-        }
+    for rel_bb in analysis.drop_sync_release_blocks.iter() {
+        let TerminatorKind::Drop { place, .. } = &body.basic_blocks[rel_bb].terminator.kind else {
+            continue;
+        };
+        let targets = place_sync_targets(&local_targets, *place, false);
+        rel_targets[rel_bb].extend(&targets);
     }
     let mut paired = Vec::new();
     for &(acq_bb, acq_targets) in &acq_entries {
-        for &(rel_bb, rel_targets) in &rel_entries {
-            if rel_bb != acq_bb && acq_targets.matches_any(&rel_targets) {
+        for rel_bb in rel_blocks.iter() {
+            if rel_bb != acq_bb && acq_targets.matches_any(&rel_targets[rel_bb]) {
                 paired.push((acq_bb, rel_bb));
             }
         }
     }
+
+    let mut blocking_releases_by_acq = Vec::with_capacity(acq_entries.len());
+    for &(acq_bb, acq_targets) in &acq_entries {
+        let mut blocking_releases = DenseBitSet::new_empty(body.basic_blocks.len());
+        for &(paired_acq, rel_bb) in &paired {
+            if paired_acq == acq_bb && !analysis.sync_acquire_blocks.contains(rel_bb) {
+                blocking_releases.insert(rel_bb);
+            }
+        }
+        blocking_releases_by_acq.push((acq_bb, acq_targets, blocking_releases));
+    }
+
+    let mut promoted_any = false;
+    for (bb_ctor, block) in body.basic_blocks.iter_enumerated() {
+        if block.is_cleanup {
+            continue;
+        }
+        for statement in &block.statements {
+            let StatementKind::Assign(assign) = &statement.kind else {
+                continue;
+            };
+            let (dst, rvalue) = &**assign;
+            if !dst.projection.is_empty() || !matches!(rvalue, Rvalue::Aggregate(..)) {
+                continue;
+            }
+            promoted_any |= promote_sync_guard_local(
+                tcx,
+                env,
+                body,
+                summaries,
+                bb_ctor,
+                dst.local,
+                &local_targets,
+                &blocking_releases_by_acq,
+                analysis,
+            );
+        }
+        if let TerminatorKind::Call { destination, .. } = &block.terminator.kind
+            && destination.projection.is_empty()
+        {
+            promoted_any |= promote_sync_guard_local(
+                tcx,
+                env,
+                body,
+                summaries,
+                bb_ctor,
+                destination.local,
+                &local_targets,
+                &blocking_releases_by_acq,
+                analysis,
+            );
+        }
+    }
+    if promoted_any {
+        propagate_body_fixed_point(tcx, env, body, summaries, analysis);
+    }
     paired
+}
+
+fn promote_sync_guard_local<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+    bb_ctor: BasicBlock,
+    local: Local,
+    local_targets: &IndexVec<Local, SyncTargetSet>,
+    blocking_releases_by_acq: &[(BasicBlock, SyncTargetSet, DenseBitSet<BasicBlock>)],
+    analysis: &mut AnalysisState,
+) -> bool {
+    let ty = body.local_decls[local].ty;
+    if analysis.domains.guard_owned.contains(local)
+        || !analysis.domains.local_needs_drop(tcx, env, body, local)
+        || ty_is_excluded_refcount_wrapper(tcx, env, ty)
+        || local_targets[local].is_empty()
+    {
+        return false;
+    }
+
+    let drop_glue = Instance::resolve_drop_glue(tcx, ty);
+    if let Some(summary) = summaries.get(&drop_glue)
+        && !summary.has_sync_release
+    {
+        return false;
+    }
+    let targets = local_targets[local];
+    let mut extra_lock_roots = Vec::new();
+    for target in targets.iter() {
+        if let SyncTargetBase::Local(root_local) = target.base {
+            extra_lock_roots.push(body.local_decls[root_local].ty);
+        }
+    }
+    let looks_like_guard = ty_looks_like_sync_guard_with_extra_roots(
+        tcx,
+        env,
+        body,
+        &analysis.domains.global_static_locals,
+        &extra_lock_roots,
+        ty,
+    );
+    if !looks_like_guard {
+        return false;
+    }
+    let reaches_matching_acquire = blocking_releases_by_acq.iter().any(
+        |(acq_bb, acq_targets, blocking_releases)| {
+            targets.matches_any(acq_targets)
+                && acquire_reaches_without_release(body, *acq_bb, bb_ctor, blocking_releases)
+        },
+    );
+    if !reaches_matching_acquire {
+        return false;
+    }
+
+    analysis.domains.guard_owned.insert(local);
+    if let Some(target) = analysis.domains.mut_ref_target[local] {
+        analysis.domains.guard_owned.insert(target);
+    }
+    analysis.unsafe_deref_blocks.insert(bb_ctor);
+    true
 }
 
 pub(crate) fn cfg_has_backedge(body: &Body<'_>) -> bool {
@@ -1272,11 +1404,16 @@ fn transfer_terminator<'tcx>(
         TerminatorKind::Drop { place, .. } => {
             let dropped_ty = place.ty(body, tcx).ty;
             let drop_glue = Instance::resolve_drop_glue(tcx, dropped_ty);
+            let drop_has_sync_release =
+                summaries.get(&drop_glue).is_some_and(|summary| summary.has_sync_release);
             if !place_is_preempt_guard_free(tcx, env, body, *place, &analysis.domains)
-                || summaries.get(&drop_glue).is_some_and(|summary| summary.has_sync_release)
+                || drop_has_sync_release
             {
                 analysis.has_sync_release = true;
                 analysis.sync_release_blocks.insert(bb);
+                if !ty_is_excluded_refcount_wrapper(tcx, env, dropped_ty) {
+                    analysis.drop_sync_release_blocks.insert(bb);
+                }
             }
             if analysis.domains.ptr_origin[place.local] == PointerOrigin::Tls {
                 analysis.term_deferred[bb] = true;

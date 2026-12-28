@@ -1248,7 +1248,7 @@ mod tests {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SyncTargetSet {
-    items: [Option<SyncTarget>; 4],
+    items: [Option<SyncTarget>; 8],
     len: u8,
 }
 
@@ -1263,7 +1263,7 @@ impl SyncTargetSet {
 
     pub(crate) fn insert(&mut self, target: SyncTarget) -> bool {
         let len = usize::from(self.len);
-        if len >= 4 {
+        if len >= 8 {
             return false;
         }
         for slot in &self.items[..len] {
@@ -1274,6 +1274,14 @@ impl SyncTargetSet {
         self.items[len] = Some(target);
         self.len += 1;
         true
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for target in other.iter() {
+            changed |= self.insert(target);
+        }
+        changed
     }
 
     pub(crate) fn matches_any(&self, other: &Self) -> bool {

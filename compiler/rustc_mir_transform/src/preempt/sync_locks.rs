@@ -275,7 +275,7 @@ fn adt_contains_sync_primitive<'tcx>(
             continue;
         }
         steps += 1;
-        if steps > 64 {
+        if steps > 256 {
             return false;
         }
         match cur.kind() {
@@ -310,6 +310,84 @@ fn adt_contains_sync_primitive<'tcx>(
     false
 }
 
+fn is_transparent_result_enum(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    tcx.is_diagnostic_item(sym::Option, def_id)
+        || tcx.is_diagnostic_item(sym::Result, def_id)
+        || tcx.is_lang_item(def_id, rustc_attr_ir::LangItem::Poll)
+}
+
+fn ty_is_refcount_wrapper<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
+    while let ty::Pat(inner, _) = ty.kind() {
+        ty = inner;
+    }
+    let ty::Adt(adt, _) = ty.kind() else {
+        return false;
+    };
+    tcx.is_diagnostic_item(sym::Arc, adt.did())
+        || tcx.is_diagnostic_item(sym::Rc, adt.did())
+        || (tcx.crate_name(adt.did().krate) == sym::alloc
+            && tcx.opt_item_name(adt.did()).is_some_and(|name| name.as_str() == "Weak"))
+}
+
+pub(crate) fn ty_is_excluded_refcount_wrapper<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    ty_is_excluded_refcount_wrapper_depth(tcx, env, ty, 0)
+}
+
+fn ty_is_excluded_refcount_wrapper_depth<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    mut ty: Ty<'tcx>,
+    depth: usize,
+) -> bool {
+    while let ty::Pat(inner, _) = ty.kind() {
+        ty = inner;
+    }
+    if ty_is_refcount_wrapper(tcx, ty) {
+        return true;
+    }
+    if depth >= 8 {
+        return false;
+    }
+    let ty::Adt(adt, args) = ty.kind() else {
+        return false;
+    };
+    if !is_transparent_result_enum(tcx, adt.did()) {
+        return false;
+    }
+
+    let mut found_refcount_wrapper = false;
+    for payload in args.types() {
+        if ty_is_excluded_refcount_wrapper_depth(tcx, env, payload, depth + 1) {
+            found_refcount_wrapper = true;
+        } else if payload.needs_drop(tcx, env) {
+            return false;
+        }
+    }
+    found_refcount_wrapper
+}
+
+fn adt_is_lock_container<'tcx>(tcx: TyCtxt<'tcx>, adt: ty::AdtDef<'tcx>) -> bool {
+    adt.is_box()
+        || tcx.is_diagnostic_item(sym::Arc, adt.did())
+        || tcx.is_diagnostic_item(sym::Rc, adt.did())
+        || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull)
+        || tcx.is_diagnostic_item(sym::Vec, adt.did())
+        || tcx.is_diagnostic_item(sym::VecDeque, adt.did())
+        || adt.is_unsafe_cell()
+        || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::MaybeUninit)
+        || adt.is_manually_drop()
+        || tcx.is_diagnostic_item(sym::OnceLock, adt.did())
+}
+
+fn adt_is_core_atomic_type(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    def_id_in_core_sync_atomic(tcx, adt.did())
+        && tcx.item_name(adt.did()).as_str().starts_with("Atomic")
+}
+
 fn collect_lock_adts<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
@@ -324,47 +402,39 @@ fn collect_lock_adts<'tcx>(
             continue;
         }
         steps += 1;
-        if steps > 64 {
+        if steps > 256 {
             break;
         }
         match cur.kind() {
             ty::Ref(_, inner, _) | ty::RawPtr(inner, _) | ty::Pat(inner, _) => pending.push(inner),
+            ty::Slice(inner) | ty::Array(inner, _) => pending.push(inner),
             ty::Tuple(elems) => pending.extend(elems.iter()),
             ty::Adt(adt, args) => {
-                if adt.is_phantom_data()
-                    || adt.is_unsafe_cell()
-                    || adt.is_manually_drop()
-                    || adt.is_union()
-                {
+                if adt.is_phantom_data() || adt.is_union() {
                     continue;
                 }
-                if adt.is_box()
-                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                    || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull)
-                {
-                    if let Some(elem) = args.types().next()
-                        && !matches!(elem.kind(), ty::Slice(..) | ty::Array(..))
-                    {
+                if adt_is_core_atomic_type(tcx, adt) {
+                    out.insert(tcx.erase_and_anonymize_regions(cur));
+                    continue;
+                }
+                if adt_is_lock_container(tcx, adt) {
+                    if let Some(elem) = args.types().next() {
                         pending.push(elem);
                     }
                     continue;
                 }
-                if !tcx.is_diagnostic_item(sym::Option, adt.did())
-                    && !tcx.is_diagnostic_item(sym::Result, adt.did())
+                if !is_transparent_result_enum(tcx, adt.did())
                     && !tcx.is_diagnostic_item(sym::Vec, adt.did())
                     && !def_id_in_core_sync_atomic(tcx, adt.did())
                     && adt_contains_sync_primitive(tcx, env, cur)
                 {
                     out.insert(tcx.erase_and_anonymize_regions(cur));
                 }
-                if adt.is_struct() {
-                    for field in adt.all_fields() {
-                        if let Ok(field_ty) =
-                            tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                        {
-                            pending.push(field_ty);
-                        }
+                for field in adt.all_fields() {
+                    if let Ok(field_ty) =
+                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
+                    {
+                        pending.push(field_ty);
                     }
                 }
             }
@@ -380,6 +450,20 @@ pub(crate) fn output_ty_looks_like_sync_guard<'tcx>(
     global_static_locals: &DenseBitSet<Local>,
     output_ty: Ty<'tcx>,
 ) -> bool {
+    ty_looks_like_sync_guard_with_extra_roots(tcx, env, body, global_static_locals, &[], output_ty)
+}
+
+pub(crate) fn ty_looks_like_sync_guard_with_extra_roots<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    body: &Body<'tcx>,
+    global_static_locals: &DenseBitSet<Local>,
+    extra_lock_roots: &[Ty<'tcx>],
+    output_ty: Ty<'tcx>,
+) -> bool {
+    if ty_is_excluded_refcount_wrapper(tcx, env, output_ty) {
+        return false;
+    }
     let mut lock_adts = FxHashSet::default();
     let mut input_adts = FxHashSet::default();
     for local in body.args_iter() {
@@ -404,22 +488,42 @@ pub(crate) fn output_ty_looks_like_sync_guard<'tcx>(
     for local in global_static_locals.iter() {
         collect_lock_adts(tcx, env, body.local_decls[local].ty, &mut lock_adts);
     }
+    for &root_ty in extra_lock_roots {
+        collect_lock_adts(tcx, env, root_ty, &mut lock_adts);
+    }
     if lock_adts.is_empty() {
         return false;
     }
-    let mut pending = vec![(output_ty, true)];
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum GuardWalkState {
+        TopLevel,
+        InStructField,
+        BehindHandle,
+    }
+    let is_handle_wrapper = |inner: Ty<'tcx>| {
+        matches!(inner.kind(), ty::Slice(..) | ty::Array(..) | ty::Tuple(..) | ty::Pat(..))
+            || matches!(
+                inner.kind(),
+                ty::Adt(adt, _)
+                    if adt_is_lock_container(tcx, adt)
+                        || is_transparent_result_enum(tcx, adt.did())
+            )
+    };
+    let mut pending = vec![(output_ty, GuardWalkState::TopLevel)];
     let mut seen = FxHashSet::default();
     let mut steps = 0usize;
-    while let Some((cur, top_level)) = pending.pop() {
-        if !seen.insert((cur, top_level)) {
+    while let Some((cur, state)) = pending.pop() {
+        if !seen.insert((cur, state)) {
             continue;
         }
         steps += 1;
-        if steps > 64 {
+        if steps > 256 {
             break;
         }
         match cur.kind() {
-            ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) | ty::Pat(pointee, _) => {
+            ty::Pat(inner, _) => pending.push((inner, state)),
+            ty::Slice(inner) | ty::Array(inner, _) => pending.push((inner, state)),
+            ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => {
                 let mut inner = pointee;
                 while let ty::Pat(next, _) = inner.kind() {
                     inner = next;
@@ -429,20 +533,37 @@ pub(crate) fn output_ty_looks_like_sync_guard<'tcx>(
                 {
                     return true;
                 }
+                if is_handle_wrapper(inner) {
+                    pending.push((inner, GuardWalkState::BehindHandle));
+                }
             }
-            ty::Tuple(elems) => pending.extend(elems.iter().map(|elem| (elem, top_level))),
+            ty::Tuple(elems) => pending.extend(elems.iter().map(|elem| (elem, state))),
             ty::Adt(adt, args) => {
-                if adt.is_phantom_data() || adt.is_unsafe_cell() || adt.is_union() {
+                if adt.is_phantom_data() || adt.is_union() {
                     continue;
                 }
-                if tcx.is_diagnostic_item(sym::Option, adt.did())
-                    || tcx.is_diagnostic_item(sym::Result, adt.did())
+                if state == GuardWalkState::BehindHandle
+                    && lock_adts.contains(&tcx.erase_and_anonymize_regions(cur))
                 {
+                    return true;
+                }
+                if is_transparent_result_enum(tcx, adt.did()) {
                     for field in adt.all_fields() {
                         if let Ok(field_ty) =
                             tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
                         {
-                            pending.push((field_ty, top_level));
+                            pending.push((field_ty, state));
+                        }
+                    }
+                    continue;
+                }
+                if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull) {
+                    if let Some(elem) = args.types().next() {
+                        if lock_adts.contains(&tcx.erase_and_anonymize_regions(elem)) {
+                            return true;
+                        }
+                        if is_handle_wrapper(elem) {
+                            pending.push((elem, GuardWalkState::BehindHandle));
                         }
                     }
                     continue;
@@ -450,12 +571,25 @@ pub(crate) fn output_ty_looks_like_sync_guard<'tcx>(
                 if tcx.is_diagnostic_item(sym::Arc, adt.did())
                     || tcx.is_diagnostic_item(sym::Rc, adt.did())
                 {
-                    if !top_level
+                    if state != GuardWalkState::TopLevel
                         && let Some(elem) = args.types().next()
-                        && matches!(elem.kind(), ty::Adt(..))
-                        && lock_adts.contains(&tcx.erase_and_anonymize_regions(elem))
                     {
-                        return true;
+                        if matches!(elem.kind(), ty::Adt(..))
+                            && lock_adts.contains(&tcx.erase_and_anonymize_regions(elem))
+                        {
+                            return true;
+                        }
+                        if is_handle_wrapper(elem) {
+                            pending.push((elem, GuardWalkState::BehindHandle));
+                        }
+                    }
+                    continue;
+                }
+                if adt.is_manually_drop()
+                    || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::MaybeUninit)
+                {
+                    if let Some(elem) = args.types().next() {
+                        pending.push((elem, state));
                     }
                     continue;
                 }
@@ -466,18 +600,28 @@ pub(crate) fn output_ty_looks_like_sync_guard<'tcx>(
                         {
                             return true;
                         }
-                        pending.push((elem, top_level));
+                        pending.push((elem, state));
                     }
                     continue;
                 }
-                if top_level && input_adts.contains(&tcx.erase_and_anonymize_regions(cur)) {
+                if state == GuardWalkState::TopLevel
+                    && input_adts.contains(&tcx.erase_and_anonymize_regions(cur))
+                {
                     continue;
                 }
-                for field in adt.all_fields() {
-                    if let Ok(field_ty) =
-                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    {
-                        pending.push((field_ty, false));
+                if adt_is_lock_container(tcx, adt) {
+                    if let Some(elem) = args.types().next() {
+                        pending.push((elem, state));
+                    }
+                    continue;
+                }
+                if state != GuardWalkState::BehindHandle {
+                    for field in adt.all_fields() {
+                        if let Ok(field_ty) =
+                            tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
+                        {
+                            pending.push((field_ty, GuardWalkState::InStructField));
+                        }
                     }
                 }
             }
@@ -510,62 +654,94 @@ fn compute_sync_region_over_edges(
         }
     }
 
+    let mut releases_by_acquire: BTreeMap<BasicBlock, Vec<BasicBlock>> = BTreeMap::new();
+    let mut paired_release_blocks = DenseBitSet::new_empty(block_count);
+    for &(acq_bb, rel_bb) in paired_releases {
+        if !is_cleanup[acq_bb.index()] && !is_cleanup[rel_bb.index()] {
+            releases_by_acquire.entry(acq_bb).or_default().push(rel_bb);
+            paired_release_blocks.insert(rel_bb);
+        }
+    }
+    for rel_bbs in releases_by_acquire.values_mut() {
+        rel_bbs.sort_unstable();
+        rel_bbs.dedup();
+    }
+
     if !unsafe_deref.is_empty() {
-        let mut reached_pure_release = false;
-        let mut forward = acquire.clone();
-        let mut stack: Vec<_> = acquire.iter().collect();
-        while let Some(block) = stack.pop() {
-            if release.contains(block) && !acquire.contains(block) {
-                reached_pure_release = true;
+        for acq_bb in acquire.iter() {
+            if is_cleanup[acq_bb.index()] {
                 continue;
             }
-            for &successor in &succs[block.index()] {
-                if !is_cleanup[successor.index()] && forward.insert(successor) {
-                    stack.push(successor);
+            let matching_releases = releases_by_acquire.get(&acq_bb);
+            let is_stopping_release = |block: BasicBlock| {
+                if let Some(rel_bbs) = matching_releases {
+                    rel_bbs.contains(&block) && !acquire.contains(block)
+                } else {
+                    release.contains(block)
+                        && !acquire.contains(block)
+                        && !paired_release_blocks.contains(block)
+                }
+            };
+
+            let mut reached_pure_release = false;
+            let mut forward = DenseBitSet::new_empty(block_count);
+            forward.insert(acq_bb);
+            let mut stack = vec![acq_bb];
+            while let Some(block) = stack.pop() {
+                if block != acq_bb && is_stopping_release(block) {
+                    reached_pure_release = true;
+                    continue;
+                }
+                for &successor in &succs[block.index()] {
+                    if !is_cleanup[successor.index()] && forward.insert(successor) {
+                        stack.push(successor);
+                    }
                 }
             }
-        }
 
-        let mut backward = unsafe_deref.clone();
-        let mut stack: Vec<_> = unsafe_deref.iter().collect();
-        while let Some(block) = stack.pop() {
-            for &predecessor in &predecessors[block.index()] {
-                if !is_cleanup[predecessor.index()]
-                    && !(release.contains(predecessor) && !acquire.contains(predecessor))
-                    && backward.insert(predecessor)
-                {
-                    stack.push(predecessor);
+            let mut backward = DenseBitSet::new_empty(block_count);
+            let mut stack: Vec<_> = unsafe_deref
+                .iter()
+                .filter(|&block| !is_cleanup[block.index()])
+                .collect();
+            for &block in &stack {
+                backward.insert(block);
+            }
+            while let Some(block) = stack.pop() {
+                for &predecessor in &predecessors[block.index()] {
+                    if is_cleanup[predecessor.index()] || is_stopping_release(predecessor) {
+                        continue;
+                    }
+                    if backward.insert(predecessor) {
+                        stack.push(predecessor);
+                    }
                 }
             }
-        }
 
-        for block in 0..block_count {
-            let block = BasicBlock::from_usize(block);
-            if forward.contains(block) && backward.contains(block) {
-                deferred_blocks.insert(block);
-                if reached_pure_release && !output_ty_is_unit_or_bool {
-                    self_contained_sync_section = true;
+            let mut added_any = false;
+            for block in 0..block_count {
+                let block = BasicBlock::from_usize(block);
+                if forward.contains(block) && backward.contains(block) {
+                    deferred_blocks.insert(block);
+                    added_any = true;
                 }
+            }
+            if added_any && reached_pure_release && !output_ty_is_unit_or_bool {
+                self_contained_sync_section = true;
             }
         }
     }
 
     if !paired_releases.is_empty() {
-        let mut releases_by_acquire: BTreeMap<BasicBlock, Vec<BasicBlock>> = BTreeMap::new();
-        for &(acq_bb, rel_bb) in paired_releases {
-            if acq_bb != rel_bb && !is_cleanup[acq_bb.index()] && !is_cleanup[rel_bb.index()] {
-                let entry = releases_by_acquire.entry(acq_bb).or_default();
-                if !entry.contains(&rel_bb) {
-                    entry.push(rel_bb);
-                }
-            }
-        }
-        for (acq_bb, rel_bbs) in releases_by_acquire {
+        for (&acq_bb, rel_bbs) in &releases_by_acquire {
+            let is_matching_pure_release = |block: BasicBlock| {
+                rel_bbs.contains(&block) && !acquire.contains(block)
+            };
             let mut forward = DenseBitSet::new_empty(block_count);
             forward.insert(acq_bb);
             let mut stack = vec![acq_bb];
             while let Some(block) = stack.pop() {
-                if block != acq_bb && release.contains(block) && !acquire.contains(block) {
+                if block != acq_bb && is_matching_pure_release(block) {
                     continue;
                 }
                 for &successor in &succs[block.index()] {
@@ -577,7 +753,7 @@ fn compute_sync_region_over_edges(
 
             let mut backward = DenseBitSet::new_empty(block_count);
             let mut stack = Vec::new();
-            for &rel_bb in &rel_bbs {
+            for &rel_bb in rel_bbs {
                 if forward.contains(rel_bb) && backward.insert(rel_bb) {
                     stack.push(rel_bb);
                 }
@@ -594,7 +770,7 @@ fn compute_sync_region_over_edges(
                         backward.insert(predecessor);
                         continue;
                     }
-                    if release.contains(predecessor) && !acquire.contains(predecessor) {
+                    if is_matching_pure_release(predecessor) {
                         continue;
                     }
                     if backward.insert(predecessor) {
@@ -645,47 +821,95 @@ pub(crate) fn compute_sync_critical_section(
     )
 }
 
+pub(crate) fn acquire_reaches_without_release(
+    body: &Body<'_>,
+    acq_bb: BasicBlock,
+    target_bb: BasicBlock,
+    blocking_releases: &DenseBitSet<BasicBlock>,
+) -> bool {
+    if acq_bb == target_bb {
+        return !body.basic_blocks[acq_bb].is_cleanup;
+    }
+    if body.basic_blocks[acq_bb].is_cleanup {
+        return false;
+    }
+
+    let mut visited = DenseBitSet::new_empty(body.basic_blocks.len());
+    visited.insert(acq_bb);
+    let mut stack = vec![acq_bb];
+    while let Some(block) = stack.pop() {
+        if block == target_bb {
+            return true;
+        }
+        if block != acq_bb && blocking_releases.contains(block) {
+            continue;
+        }
+        for successor in body.basic_blocks[block].terminator.successors() {
+            if !body.basic_blocks[successor].is_cleanup && visited.insert(successor) {
+                stack.push(successor);
+            }
+        }
+    }
+    false
+}
+
 fn has_unreleased_acquire_reaching_return_over_edges(
     is_cleanup: &[bool],
     succs: &[Vec<BasicBlock>],
     returns: &[bool],
     sync_acquire_blocks: &DenseBitSet<BasicBlock>,
     sync_release_blocks: &DenseBitSet<BasicBlock>,
+    paired_releases: &[(BasicBlock, BasicBlock)],
 ) -> bool {
     if sync_acquire_blocks.is_empty() {
         return false;
     }
-    let mut visited = DenseBitSet::new_empty(succs.len());
-    let mut queue = Vec::new();
-    for acquire in sync_acquire_blocks.iter() {
-        if is_cleanup[acquire.index()] {
-            continue;
-        }
-        if returns[acquire.index()] {
-            return true;
-        }
-        for &successor in &succs[acquire.index()] {
-            if !is_cleanup[successor.index()]
-                && !sync_release_blocks.contains(successor)
-                && visited.insert(successor)
-            {
-                queue.push(successor);
-            }
+    let mut releases_by_acquire: BTreeMap<BasicBlock, Vec<BasicBlock>> = BTreeMap::new();
+    let mut paired_release_blocks = DenseBitSet::new_empty(succs.len());
+    for &(acq_bb, rel_bb) in paired_releases {
+        if !is_cleanup[acq_bb.index()] && !is_cleanup[rel_bb.index()] {
+            releases_by_acquire.entry(acq_bb).or_default().push(rel_bb);
+            paired_release_blocks.insert(rel_bb);
         }
     }
-    while let Some(block) = queue.pop() {
-        if sync_release_blocks.contains(block) {
+    for rel_bbs in releases_by_acquire.values_mut() {
+        rel_bbs.sort_unstable();
+        rel_bbs.dedup();
+    }
+
+    for acq_bb in sync_acquire_blocks.iter() {
+        if is_cleanup[acq_bb.index()] {
             continue;
         }
-        if returns[block.index()] {
+        if returns[acq_bb.index()] {
             return true;
         }
-        for &successor in &succs[block.index()] {
-            if !is_cleanup[successor.index()]
-                && !sync_release_blocks.contains(successor)
-                && visited.insert(successor)
-            {
-                queue.push(successor);
+
+        let matching_releases = releases_by_acquire.get(&acq_bb);
+        let is_blocking_release = |block: BasicBlock| {
+            if let Some(rel_bbs) = matching_releases {
+                block != acq_bb && rel_bbs.contains(&block)
+            } else {
+                sync_release_blocks.contains(block) && !paired_release_blocks.contains(block)
+            }
+        };
+        let mut visited = DenseBitSet::new_empty(succs.len());
+        visited.insert(acq_bb);
+        let mut queue = vec![acq_bb];
+        while let Some(block) = queue.pop() {
+            if block != acq_bb && is_blocking_release(block) {
+                continue;
+            }
+            if returns[block.index()] {
+                return true;
+            }
+            for &successor in &succs[block.index()] {
+                if !is_cleanup[successor.index()]
+                    && !is_blocking_release(successor)
+                    && visited.insert(successor)
+                {
+                    queue.push(successor);
+                }
             }
         }
     }
@@ -696,6 +920,7 @@ pub(crate) fn has_unreleased_acquire_reaching_return(
     body: &Body<'_>,
     sync_acquire_blocks: &DenseBitSet<BasicBlock>,
     sync_release_blocks: &DenseBitSet<BasicBlock>,
+    paired_releases: &[(BasicBlock, BasicBlock)],
 ) -> bool {
     let is_cleanup: Vec<_> = body.basic_blocks.iter().map(|block| block.is_cleanup).collect();
     let returns: Vec<_> = body
@@ -720,6 +945,7 @@ pub(crate) fn has_unreleased_acquire_reaching_return(
         &returns,
         sync_acquire_blocks,
         sync_release_blocks,
+        paired_releases,
     )
 }
 
@@ -913,34 +1139,77 @@ mod tests {
         assert!(result.self_contained_sync_section);
     }
 
+    #[test]
+    fn nested_paired_regions_keep_inner_release_inside_outer_region() {
+        let result = region_with_pairs(
+            &[&[1], &[2], &[3], &[4], &[5], &[]],
+            &[0, 1],
+            &[2, 4],
+            &[],
+            &[(0, 4), (1, 2)],
+            false,
+        );
+        assert_eq!(
+            result.deferred_blocks.iter().map(|block| block.index()).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn nested_case_one_walk_crosses_inner_release_for_outer_acquire() {
+        let result = region_with_pairs(
+            &[&[1], &[2], &[3], &[4], &[]],
+            &[0, 1],
+            &[2, 4],
+            &[3],
+            &[(0, 4), (1, 2)],
+            false,
+        );
+        assert_eq!(
+            result.deferred_blocks.iter().map(|block| block.index()).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn unpaired_outer_acquire_crosses_paired_inner_release_to_return() {
+        assert!(unreleased(&[&[1], &[2], &[3], &[]], &[3], &[0, 1], &[2], &[(1, 2)]));
+    }
+
     fn unreleased(
         succs: &[&[usize]],
         returns: &[usize],
         acquire: &[usize],
         release: &[usize],
+        paired: &[(usize, usize)],
     ) -> bool {
         let edges: Vec<Vec<_>> = succs
             .iter()
             .map(|targets| targets.iter().map(|&target| BasicBlock::from_usize(target)).collect())
             .collect();
         let returns = (0..edges.len()).map(|index| returns.contains(&index)).collect::<Vec<_>>();
+        let pairs: Vec<_> = paired
+            .iter()
+            .map(|&(a, r)| (BasicBlock::from_usize(a), BasicBlock::from_usize(r)))
+            .collect();
         has_unreleased_acquire_reaching_return_over_edges(
             &vec![false; edges.len()],
             &edges,
             &returns,
             &blocks(edges.len(), acquire),
             &blocks(edges.len(), release),
+            &pairs,
         )
     }
 
     #[test]
     fn unreleased_acquire_reaches_return_when_acquire_is_also_release() {
-        assert!(unreleased(&[&[1], &[]], &[1], &[0], &[0]));
+        assert!(unreleased(&[&[1], &[]], &[1], &[0], &[0], &[]));
     }
 
     #[test]
     fn release_between_acquire_and_return_stops_path() {
-        assert!(!unreleased(&[&[1], &[2], &[]], &[2], &[0], &[1]));
+        assert!(!unreleased(&[&[1], &[2], &[]], &[2], &[0], &[1], &[]));
     }
 
     #[test]
@@ -950,6 +1219,18 @@ mod tests {
             &[4, 5],
             &[0],
             &[3],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn inner_release_does_not_clear_outer_acquire_before_return() {
+        assert!(unreleased(
+            &[&[1, 4], &[2], &[3], &[], &[]],
+            &[3],
+            &[0, 1],
+            &[2, 4],
+            &[(0, 4), (1, 2)],
         ));
     }
 }
