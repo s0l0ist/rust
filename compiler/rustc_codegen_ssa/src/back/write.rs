@@ -113,6 +113,7 @@ pub struct ModuleConfig {
     pub autodiff: Vec<config::AutoDiff>,
     pub autodiff_post_passes: Option<String>,
     pub offload: Vec<config::Offload>,
+    pub preempt_mode: config::PreemptMode,
 }
 
 impl ModuleConfig {
@@ -261,6 +262,10 @@ impl ModuleConfig {
                 None
             ),
             offload: if_regular!(sess.opts.unstable_opts.offload.clone(), vec![]),
+            preempt_mode: if_regular!(
+                sess.opts.unstable_opts.preempt_mode,
+                config::PreemptMode::Off
+            ),
         }
     }
 

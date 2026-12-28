@@ -35,7 +35,10 @@ impl<'tcx> TyCtxt<'tcx> {
         //
         // A `ClosureOnceShim` with the track_caller attribute does not have a symbol,
         // and therefore can be skipped here.
-        if let InstanceKind::Shim(ShimKind::Reify(_, _)) = instance_kind
+        if let InstanceKind::Shim(ShimKind::Reify(
+            _,
+            None | Some(crate::ty::ReifyReason::FnPtr | crate::ty::ReifyReason::Vtable),
+        )) = instance_kind
             && attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER)
         {
             if attrs.flags.contains(CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL) {
@@ -48,6 +51,32 @@ impl<'tcx> TyCtxt<'tcx> {
 
             if attrs.symbol_name.is_some() {
                 attrs.to_mut().symbol_name = None;
+            }
+        } else if let InstanceKind::Shim(ShimKind::Reify(
+            _,
+            Some(crate::ty::ReifyReason::PreemptIndirect { .. }),
+        )) = instance_kind
+        {
+            let attrs_mut = attrs.to_mut();
+            attrs_mut.flags.remove(
+                CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
+                    | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
+                    | CodegenFnAttrFlags::USED_COMPILER
+                    | CodegenFnAttrFlags::USED_LINKER
+                    | CodegenFnAttrFlags::ALLOCATOR
+                    | CodegenFnAttrFlags::DEALLOCATOR
+                    | CodegenFnAttrFlags::REALLOCATOR
+                    | CodegenFnAttrFlags::ALLOCATOR_ZEROED
+                    | CodegenFnAttrFlags::FOREIGN_ITEM,
+            );
+            attrs_mut.symbol_name = None;
+            attrs_mut.foreign_item_symbol_alias = None;
+            attrs_mut.link_ordinal = None;
+            attrs_mut.linkage = None;
+            attrs_mut.import_linkage = None;
+            attrs_mut.link_section = None;
+            if matches!(attrs_mut.inline, InlineAttr::Force { .. }) {
+                attrs_mut.inline = InlineAttr::Hint;
             }
         }
 

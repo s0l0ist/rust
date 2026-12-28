@@ -942,6 +942,49 @@ marker_impls! {
         {T: PointeeSized} pattern_type!(*mut T is !null),
 }
 
+/// A type that does not contain a live preemption guard.
+#[lang = "preempt_guard_free"]
+#[unstable(feature = "preempt", issue = "none")]
+pub unsafe auto trait PreemptGuardFree {}
+
+/// A value that is safe to carry across a preemption point.
+#[lang = "preempt_value"]
+#[unstable(feature = "preempt", issue = "none")]
+pub unsafe auto trait PreemptValue {}
+
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: PointeeSized> !PreemptValue for *const T {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: PointeeSized> !PreemptValue for *mut T {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: PointeeSized> !PreemptValue for pattern_type!(*const T is !null) {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: PointeeSized> !PreemptValue for pattern_type!(*mut T is !null) {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: PointeeSized> !PreemptValue for UnsafeCell<T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: PointeeSized> !PreemptValue for UnsafePinned<T> {}
+
+marker_impls! {
+    #[unstable(feature = "preempt", issue = "none")]
+    unsafe PreemptValue for
+        {T: PointeeSized} PhantomData<T>,
+        {T: PointeeSized + PreemptValue} &T,
+        {T: PointeeSized + PreemptValue} &mut T,
+}
+
+marker_impls! {
+    #[unstable(feature = "preempt", issue = "none")]
+    unsafe PreemptGuardFree for
+        {T: PointeeSized} PhantomData<T>,
+        {T: PointeeSized} *const T,
+        {T: PointeeSized} *mut T,
+        {T: PointeeSized + PreemptGuardFree} &T,
+        {T: PointeeSized + PreemptGuardFree} &mut T,
+        {T: PointeeSized} pattern_type!(*const T is !null),
+        {T: PointeeSized} pattern_type!(*mut T is !null),
+}
+
 /// Types that do not require any pinning guarantees.
 ///
 /// For information on what "pinning" is, see the [`pin` module] documentation.

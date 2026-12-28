@@ -56,6 +56,9 @@ impl Condvar {
     pub unsafe fn wait(&self, mutex: &Mutex) {
         // SAFETY: the caller guarantees that the lock is owned, thus the mutex
         // must have been initialized already.
+        #[cfg(preempt_compiler)]
+        let mutex = unsafe { mutex.inner.pal.get_unchecked() };
+        #[cfg(not(preempt_compiler))]
         let mutex = unsafe { mutex.pal.get_unchecked() };
         self.verify(mutex);
         // SAFETY: we called `init` above, we verified that this condition
@@ -63,10 +66,12 @@ impl Condvar {
         // `mutex` is locked by the current thread.
         unsafe { self.get().wait(mutex) }
     }
-
     pub unsafe fn wait_timeout(&self, mutex: &Mutex, dur: Duration) -> bool {
         // SAFETY: the caller guarantees that the lock is owned, thus the mutex
         // must have been initialized already.
+        #[cfg(preempt_compiler)]
+        let mutex = unsafe { mutex.inner.pal.get_unchecked() };
+        #[cfg(not(preempt_compiler))]
         let mutex = unsafe { mutex.pal.get_unchecked() };
         self.verify(mutex);
 

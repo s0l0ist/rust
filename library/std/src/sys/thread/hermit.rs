@@ -41,19 +41,29 @@ impl Thread {
         } else {
             Ok(Thread { tid })
         };
-
+        #[cfg_attr(preempt_compiler, rustc_preempt_boundary)]
         extern "C" fn thread_start(data: usize) {
-            // SAFETY: we are simply recreating the box that was leaked earlier.
-            let init =
-                unsafe { Box::from_raw(ptr::with_exposed_provenance_mut::<ThreadInit>(data)) };
-            let rust_start = init.init();
+            let rust_start = {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                // SAFETY: we are simply recreating the box that was leaked earlier.
+                let init =
+                    unsafe { Box::from_raw(ptr::with_exposed_provenance_mut::<ThreadInit>(data)) };
+                init.init()
+            };
+            #[cfg(preempt_compiler)]
+            crate::sync::preempt::clear_poison();
             rust_start();
 
             // Run all destructors.
-            unsafe {
-                crate::sys::thread_local::destructors::run();
+            {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                unsafe {
+                    crate::sys::thread_local::destructors::run();
+                }
+                crate::rt::thread_cleanup();
             }
-            crate::rt::thread_cleanup();
         }
     }
 

@@ -774,6 +774,7 @@ pub(crate) unsafe fn llvm_optimize<'ll>(
     let extra_passes = if !is_lto { config.passes.join(",") } else { "".to_string() };
 
     let llvm_plugins = config.llvm_plugins.join(",");
+    let emits_async_safepoints = config.preempt_mode.emits_async_safepoints();
 
     let enzyme_fn = if consider_ad {
         let wrapper = llvm::EnzymeWrapper::get_instance();
@@ -820,6 +821,7 @@ pub(crate) unsafe fn llvm_optimize<'ll>(
             extra_passes.len(),
             llvm_plugins.as_ptr(),
             llvm_plugins.len(),
+            emits_async_safepoints,
         )
     };
 

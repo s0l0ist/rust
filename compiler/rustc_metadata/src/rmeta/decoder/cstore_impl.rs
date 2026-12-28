@@ -10,6 +10,7 @@ use rustc_hir::def_id::{CrateNum, DefId, DefIdMap, LOCAL_CRATE};
 use rustc_hir::definitions::{DefKey, DefPath, DefPathHash};
 use rustc_middle::arena::ArenaAllocatable;
 use rustc_middle::middle::exported_symbols::ExportedSymbol;
+use rustc_middle::middle::preempt::{DeferralCauseKind, PreemptSummary};
 use rustc_middle::middle::resolve::{AmbigModChild, ModChild};
 use rustc_middle::middle::stability::DeprecationEntry;
 use rustc_middle::queries::ExternProviders;
@@ -304,6 +305,16 @@ provide! { tcx, def_id, other, cdata,
                 &*tcx.arena.alloc_from_iter(lazy.decode((cdata, tcx)))
             })
             .unwrap_or_default()
+    }
+    preempt_export_summary => {
+        cdata.get_preempt_export_summary(tcx, def_id.index).unwrap_or_else(|| {
+            let cause = if tcx.is_foreign_item(def_id) {
+                DeferralCauseKind::ForeignFunctionCall
+            } else {
+                DeferralCauseKind::MissingCrateMetadata
+            };
+            PreemptSummary::requires_caller(cause)
+        })
     }
     opaque_ty_origin => { table }
     assumed_wf_types_for_rpitit => { table }

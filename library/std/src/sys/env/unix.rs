@@ -108,11 +108,8 @@ pub fn env() -> Env {
         })
     }
 }
-
 pub fn getenv(k: &OsStr) -> Option<OsString> {
-    // environment variables with a nul byte can't be set, so their value is
-    // always None as well
-    run_with_cstr(k.as_bytes(), &|k| {
+    fn getenv_cstr(k: &CStr) -> io::Result<Option<OsString>> {
         let _guard = env_read_lock();
         let v = unsafe { libc::getenv(k.as_ptr()) } as *const libc::c_char;
 
@@ -124,11 +121,11 @@ pub fn getenv(k: &OsStr) -> Option<OsString> {
 
             Ok(Some(OsStringExt::from_vec(bytes)))
         }
-    })
-    .ok()
-    .flatten()
+    }
+    // environment variables with a nul byte can't be set, so their value is
+    // always None as well
+    run_with_cstr(k.as_bytes(), &getenv_cstr).ok().flatten()
 }
-
 pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
     run_with_cstr(k.as_bytes(), &|k| {
         run_with_cstr(v.as_bytes(), &|v| {
@@ -137,7 +134,6 @@ pub unsafe fn setenv(k: &OsStr, v: &OsStr) -> io::Result<()> {
         })
     })
 }
-
 pub unsafe fn unsetenv(n: &OsStr) -> io::Result<()> {
     run_with_cstr(n.as_bytes(), &|nbuf| {
         let _guard = ENV_LOCK.write();

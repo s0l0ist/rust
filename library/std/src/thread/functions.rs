@@ -529,6 +529,8 @@ impl Drop for PanicGuard {
 /// [`thread::park_timeout`]: park_timeout
 /// [release sequence]: https://en.cppreference.com/w/cpp/atomic/memory_order#Release_sequence
 #[stable(feature = "rust1", since = "1.0.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "preempt_blocking_wait")]
+#[rustc_preempt_root(sync_wait)]
 pub fn park() {
     let guard = PanicGuard;
     // SAFETY: park_timeout is called on the parker owned by this thread.
@@ -595,7 +597,9 @@ pub fn park_timeout_ms(ms: u32) {
 ///     timeout_remaining = timeout - elapsed;
 /// }
 /// ```
+#[cfg_attr(not(test), rustc_diagnostic_item = "preempt_blocking_wait_timeout")]
 #[stable(feature = "park_timeout", since = "1.4.0")]
+#[rustc_preempt_root(sync_wait)]
 pub fn park_timeout(dur: Duration) {
     let guard = PanicGuard;
     // SAFETY: park_timeout is called on a handle owned by this thread.

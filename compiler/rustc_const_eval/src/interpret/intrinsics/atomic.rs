@@ -34,11 +34,31 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 let val = M::atomic_load(self, &place, ord)?;
                 self.write_scalar(val, dest)?;
             }
+            sym::atomic_load_singlethread => {
+                let ord = get_ord_at(1);
+                let [ptr] = args else {
+                    span_bug!(self.cur_span(), "invalid `atomic_load_singlethread` call")
+                };
+
+                let place = self.deref_pointer(ptr)?;
+                let val = M::atomic_load(self, &place, ord)?;
+                self.write_scalar(val, dest)?;
+            }
             sym::atomic_store => {
                 let ord = get_ord_at(1);
                 let _volatile = generic_args.const_at(2).to_value(); // makes no difference for us
                 let [ptr, val] = args else {
                     span_bug!(self.cur_span(), "invalid `atomic_store` call")
+                };
+
+                let place = self.deref_pointer(ptr)?;
+                let val = self.read_immediate(val)?;
+                M::atomic_store(self, &place, &val, ord)?;
+            }
+            sym::atomic_store_singlethread => {
+                let ord = get_ord_at(1);
+                let [ptr, val] = args else {
+                    span_bug!(self.cur_span(), "invalid `atomic_store_singlethread` call")
                 };
 
                 let place = self.deref_pointer(ptr)?;

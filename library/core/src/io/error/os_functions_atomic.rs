@@ -14,7 +14,6 @@ use crate::sync::atomic;
 /// These default functions are not reachable, but have them just to be safe.
 static OS_FUNCTIONS: atomic::AtomicPtr<OsFunctions> =
     atomic::AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
-
 fn get_os_functions() -> &'static OsFunctions {
     // SAFETY:
     //  * `OS_FUNCTIONS` is initially a pointer to `OsFunctions::DEFAULT`, which is valid for a static lifetime.

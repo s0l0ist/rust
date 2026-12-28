@@ -396,6 +396,22 @@ impl<'tcx, P: Printer<'tcx> + std::fmt::Write> Print<P> for ty::ShimKind<'tcx> {
             ty::ShimKind::Reify(_, Some(ty::ReifyReason::Vtable)) => {
                 cx.write_str("shim(reify-vtable)")
             }
+            ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { poison: false, track_caller: false }),
+            ) => cx.write_str("shim(reify-preempt)"),
+            ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { poison: true, track_caller: false }),
+            ) => cx.write_str("shim(reify-preempt-poison)"),
+            ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { poison: false, track_caller: true }),
+            ) => cx.write_str("shim(reify-preempt-tc)"),
+            ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { poison: true, track_caller: true }),
+            ) => cx.write_str("shim(reify-preempt-poison-tc)"),
             ty::ShimKind::ThreadLocal(_) => cx.write_str("shim(tls)"),
             ty::ShimKind::FnPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
             ty::ShimKind::ClosureOnce { .. } => cx.write_str("shim"),

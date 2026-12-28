@@ -58,7 +58,6 @@ struct Exception {
     canary: *const u8,
     cause: Box<dyn Any + Send>,
 }
-
 pub(crate) fn panic(data: &mut dyn PanicPayload) -> u32 {
     let exception = Box::new(Exception {
         _uwe: uw::_Unwind_Exception {
@@ -80,7 +79,6 @@ pub(crate) fn panic(data: &mut dyn PanicPayload) -> u32 {
         super::__rust_drop_panic();
     }
 }
-
 pub(crate) unsafe fn cleanup(ptr: *mut u8) -> Box<dyn Any + Send> {
     unsafe {
         let exception = ptr as *mut uw::_Unwind_Exception;

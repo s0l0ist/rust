@@ -26,6 +26,7 @@ use crate::sync::nonpoison::{Condvar, Mutex};
 /// });
 /// ```
 #[stable(feature = "rust1", since = "1.0.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "Barrier")]
 pub struct Barrier {
     lock: Mutex<BarrierState>,
     cvar: Condvar,
@@ -165,3 +166,6 @@ impl BarrierWaitResult {
         self.0
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl crate::marker::PreemptValue for Barrier {}

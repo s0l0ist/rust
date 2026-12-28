@@ -208,7 +208,12 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
         schema: Option<&PointerAuthSchema>,
     ) -> Result<Value<'ll>, u64> {
         match global_alloc {
-            GlobalAlloc::Function { instance, .. } => Ok(self.get_fn_addr(instance, schema)),
+            GlobalAlloc::Function { instance, .. } => {
+                let instance = rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                    self.tcx, instance,
+                );
+                Ok(self.get_fn_addr(instance, schema))
+            }
             GlobalAlloc::Static(def_id) => {
                 assert!(self.tcx.is_static(def_id));
                 assert!(!self.tcx.is_thread_local_static(def_id));

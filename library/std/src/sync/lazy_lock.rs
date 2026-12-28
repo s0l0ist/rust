@@ -78,6 +78,7 @@ union Data<T, F> {
 /// }
 /// ```
 #[stable(feature = "lazy_cell", since = "1.80.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "LazyLock")]
 pub struct LazyLock<#[rustc_assert_variance(invariant)] T, F = fn() -> T> {
     // FIXME(nonpoison_once): if possible, switch to nonpoison version once it is available
     once: Once,
@@ -485,3 +486,9 @@ unsafe impl<T: Sync + Send, F: Send> Sync for LazyLock<T, F> {}
 impl<T: RefUnwindSafe + UnwindSafe, F: UnwindSafe> RefUnwindSafe for LazyLock<T, F> {}
 #[stable(feature = "lazy_cell", since = "1.80.0")]
 impl<T: UnwindSafe, F: UnwindSafe> UnwindSafe for LazyLock<T, F> {}
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: crate::marker::PreemptValue, F: crate::marker::PreemptValue> crate::marker::PreemptValue
+    for LazyLock<T, F>
+{
+}

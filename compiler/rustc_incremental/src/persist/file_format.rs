@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::{array, env, fs};
 
 use rustc_data_structures::memmap::Mmap;
+use rustc_middle::middle::preempt::PREEMPT_SUMMARY_SCHEMA_VERSION;
 use rustc_serialize::Encoder;
 use rustc_serialize::opaque::{FileEncodeResult, FileEncoder};
 use rustc_session::Session;
@@ -193,6 +194,8 @@ fn rustc_version(sess: &Session) -> Cow<'static, str> {
         && let Ok(env_version) = env::var("RUSTC_FORCE_RUSTC_VERSION")
     {
         Cow::Owned(env_version)
+    } else if sess.opts.unstable_opts.preempt_mode.is_enabled() {
+        Cow::Owned(format!("{}/preempt-v{PREEMPT_SUMMARY_SCHEMA_VERSION}", sess.cfg_version))
     } else {
         Cow::Borrowed(sess.cfg_version)
     }

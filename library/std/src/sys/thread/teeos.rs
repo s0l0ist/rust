@@ -76,11 +76,17 @@ impl Thread {
             yield_now();
             Ok(Thread { id: native })
         };
-
+        #[cfg_attr(preempt_compiler, rustc_preempt_boundary)]
         extern "C" fn thread_start(data: *mut libc::c_void) -> *mut libc::c_void {
-            // SAFETY: we are simply recreating the box that was leaked earlier.
-            let init = unsafe { Box::from_raw(data as *mut ThreadInit) };
-            let rust_start = init.init();
+            let rust_start = {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                // SAFETY: we are simply recreating the box that was leaked earlier.
+                let init = unsafe { Box::from_raw(data as *mut ThreadInit) };
+                init.init()
+            };
+            #[cfg(preempt_compiler)]
+            crate::sync::preempt::clear_poison();
             rust_start();
             ptr::null_mut()
         }

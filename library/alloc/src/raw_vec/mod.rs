@@ -75,6 +75,7 @@ const unsafe fn new_cap<T>(cap: usize) -> Cap {
 /// `usize::MAX`. This means that you need to be careful when round-tripping this type with a
 /// `Box<[T]>`, since `capacity()` won't yield the length.
 #[allow(missing_debug_implementations)]
+#[cfg_attr(not(test), rustc_diagnostic_item = "RawVec")]
 pub(crate) struct RawVec<T, A: Allocator = Global> {
     inner: RawVecInner<A>,
     _marker: PhantomData<T>,
@@ -87,6 +88,7 @@ pub(crate) struct RawVec<T, A: Allocator = Global> {
 /// Having this separation reduces the amount of code we need to monomorphize,
 /// as most operations don't need the actual type, just its layout.
 #[allow(missing_debug_implementations)]
+#[cfg_attr(not(test), rustc_diagnostic_item = "RawVecInner")]
 struct RawVecInner<A: Allocator = Global> {
     ptr: NonNull<u8>,
     /// Never used for ZSTs; it's `capacity()`'s responsibility to return usize::MAX in that case.
@@ -309,11 +311,13 @@ impl<T, A: Allocator> RawVec<T, A> {
     /// `NonNull::dangling()` if `capacity == 0` or `T` is zero-sized. In the former case, you must
     /// be careful.
     #[inline]
+    #[rustc_no_mir_inline]
     pub(crate) const fn ptr(&self) -> *mut T {
         self.inner.ptr()
     }
 
     #[inline]
+    #[rustc_no_mir_inline]
     pub(crate) const fn non_null(&self) -> NonNull<T> {
         self.inner.non_null()
     }

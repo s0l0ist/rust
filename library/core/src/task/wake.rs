@@ -1,7 +1,7 @@
 #![stable(feature = "futures_api", since = "1.36.0")]
 
 use crate::any::Any;
-use crate::marker::PhantomData;
+use crate::marker::{PhantomData, PreemptGuardFree, PreemptValue};
 use crate::mem::{ManuallyDrop, transmute};
 use crate::panic::AssertUnwindSafe;
 use crate::{fmt, ptr};
@@ -213,6 +213,9 @@ enum ExtData<'a> {
     None(()),
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptGuardFree for ExtData<'_> {}
+
 /// The context of an asynchronous task.
 ///
 /// Currently, `Context` only serves to provide access to a [`&Waker`](Waker)
@@ -232,6 +235,11 @@ pub struct Context<'a> {
     // for future `!Send` and / or `!Sync` fields.
     _marker2: PhantomData<*mut ()>,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Context<'_> {}
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptGuardFree for Context<'_> {}
 
 impl<'a> Context<'a> {
     /// Creates a new `Context` from a [`&Waker`](Waker).
@@ -411,6 +419,9 @@ impl<'a> ContextBuilder<'a> {
 pub struct Waker {
     waker: RawWaker,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Waker {}
 
 #[stable(feature = "futures_api", since = "1.36.0")]
 impl Unpin for Waker {}
@@ -745,6 +756,9 @@ impl fmt::Debug for Waker {
 pub struct LocalWaker {
     waker: RawWaker,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for LocalWaker {}
 
 #[unstable(feature = "local_waker", issue = "118959")]
 impl Unpin for LocalWaker {}

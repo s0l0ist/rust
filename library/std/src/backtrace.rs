@@ -158,10 +158,32 @@ enum Inner {
     Disabled,
     Captured(LazyLock<Capture, LazyResolve>),
 }
-
 struct Capture {
     actual_start: usize,
     frames: Vec<BacktraceFrame>,
+}
+
+#[cfg(preempt_compiler)]
+struct PreservePoisonGuard {
+    was_poisoned: bool,
+}
+
+#[cfg(preempt_compiler)]
+impl PreservePoisonGuard {
+    #[inline]
+    fn new() -> Self {
+        Self { was_poisoned: core::sync::preempt::check_poll_boundary_depth().1 }
+    }
+}
+
+#[cfg(preempt_compiler)]
+impl Drop for PreservePoisonGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.was_poisoned {
+            let _ = core::sync::preempt::clear_poison();
+        }
+    }
 }
 
 fn _assert_send_sync() {
@@ -349,6 +371,8 @@ impl Backtrace {
     // `ip`
     fn create(ip: usize) -> Backtrace {
         let _lock = lock();
+        #[cfg(preempt_compiler)]
+        let _preserve_poison = PreservePoisonGuard::new();
         let mut frames = Vec::new();
         let mut actual_start = None;
         set_image_base();
@@ -418,6 +442,7 @@ impl<'a> Backtrace {
 
 #[stable(feature = "backtrace", since = "1.65.0")]
 impl fmt::Display for Backtrace {
+    #[cfg(not(preempt_compiler))]
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         let capture = match &self.inner {
             Inner::Unsupported => return fmt.write_str("unsupported backtrace"),
@@ -432,10 +457,6 @@ impl fmt::Display for Backtrace {
             (&capture.frames[capture.actual_start..], backtrace_rs::PrintFmt::Short)
         };
 
-        // When printing paths we try to strip the cwd if it exists, otherwise
-        // we just print the path as-is. Note that we also only do this for the
-        // short format, because if it's full we presumably want to print
-        // everything.
         let cwd = crate::env::current_dir();
         let mut print_path = move |fmt: &mut fmt::Formatter<'_>, path: BytesOrWideString<'_>| {
             output_filename(fmt, path, style, cwd.as_ref().ok())
@@ -464,18 +485,127 @@ impl fmt::Display for Backtrace {
         f.finish()?;
         Ok(())
     }
+
+    #[cfg(preempt_compiler)]
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let capture = match &self.inner {
+            Inner::Unsupported => return fmt.write_str("unsupported backtrace"),
+            Inner::Disabled => return fmt.write_str("disabled backtrace"),
+            Inner::Captured(c) => &**c,
+        };
+
+        struct CaptureDisplay<'a> {
+            capture: &'a Capture,
+            full: bool,
+        }
+
+        impl fmt::Display for CaptureDisplay<'_> {
+            fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let (frames, style) = if self.full {
+                    (&self.capture.frames[..], backtrace_rs::PrintFmt::Full)
+                } else {
+                    (
+                        &self.capture.frames[self.capture.actual_start..],
+                        backtrace_rs::PrintFmt::Short,
+                    )
+                };
+
+                // When printing paths we try to strip the cwd if it exists, otherwise
+                // we just print the path as-is. Note that we also only do this for the
+                // short format, because if it's full we presumably want to print
+                // everything.
+                let cwd = crate::env::current_dir();
+                let mut print_path =
+                    move |fmt: &mut fmt::Formatter<'_>, path: BytesOrWideString<'_>| {
+                        output_filename(fmt, path, style, cwd.as_ref().ok())
+                    };
+
+                let mut f = backtrace_rs::BacktraceFmt::new(fmt, style, &mut print_path);
+                f.add_context()?;
+                for frame in frames {
+                    if frame.symbols.is_empty() {
+                        f.frame().print_raw(frame.frame.ip(), None, None, None)?;
+                    } else {
+                        for symbol in frame.symbols.iter() {
+                            f.frame().print_raw_with_column(
+                                frame.frame.ip(),
+                                symbol.name.as_ref().map(|b| backtrace_rs::SymbolName::new(b)),
+                                symbol.filename.as_ref().map(|b| match b {
+                                    BytesOrWide::Bytes(w) => BytesOrWideString::Bytes(w),
+                                    BytesOrWide::Wide(w) => BytesOrWideString::Wide(w),
+                                }),
+                                symbol.lineno,
+                                symbol.colno,
+                            )?;
+                        }
+                    }
+                }
+                f.finish()?;
+                Ok(())
+            }
+        }
+
+        let rendered = {
+            #[cfg(preempt_compiler)]
+            let _preserve_poison = PreservePoisonGuard::new();
+            let mut buf = crate::string::String::new();
+            let _ = crate::fmt::Write::write_fmt(
+                &mut buf,
+                format_args!("{}", CaptureDisplay { capture, full: fmt.alternate() }),
+            );
+            buf
+        };
+        fmt.write_str(&rendered)
+    }
 }
 
 mod helper {
     use super::*;
     pub(super) type LazyResolve = impl (FnOnce() -> Capture) + Send + Sync + UnwindSafe;
 
+    #[cfg(preempt_compiler)]
+    fn resolve_capture(mut capture: Capture) -> Capture {
+        // Use the global backtrace lock to synchronize this as it's a
+        // requirement of the `backtrace` crate, and then actually resolve
+        // everything.
+        let _lock = lock();
+        #[cfg(preempt_compiler)]
+        let _preserve_poison = PreservePoisonGuard::new();
+        for frame in capture.frames.iter_mut() {
+            let symbols = &mut frame.symbols;
+            let frame = match &frame.frame {
+                RawFrame::Actual(frame) => frame,
+                #[cfg(test)]
+                RawFrame::Fake => unimplemented!(),
+            };
+            unsafe {
+                backtrace_rs::resolve_frame_unsynchronized(frame, |symbol| {
+                    symbols.push(BacktraceSymbol {
+                        name: symbol.name().map(|m| m.as_bytes().to_vec()),
+                        filename: symbol.filename_raw().map(|b| match b {
+                            BytesOrWideString::Bytes(b) => BytesOrWide::Bytes(b.to_owned()),
+                            BytesOrWideString::Wide(b) => BytesOrWide::Wide(b.to_owned()),
+                        }),
+                        lineno: symbol.lineno(),
+                        colno: symbol.colno(),
+                    });
+                });
+            }
+        }
+
+        capture
+    }
+
     #[define_opaque(LazyResolve)]
+    #[cfg(preempt_compiler)]
+    pub(super) fn lazy_resolve(capture: Capture) -> LazyResolve {
+        move || resolve_capture(capture)
+    }
+
+    #[define_opaque(LazyResolve)]
+    #[cfg(not(preempt_compiler))]
     pub(super) fn lazy_resolve(mut capture: Capture) -> LazyResolve {
         move || {
-            // Use the global backtrace lock to synchronize this as it's a
-            // requirement of the `backtrace` crate, and then actually resolve
-            // everything.
             let _lock = lock();
             for frame in capture.frames.iter_mut() {
                 let symbols = &mut frame.symbols;
@@ -498,7 +628,6 @@ mod helper {
                     });
                 }
             }
-
             capture
         }
     }

@@ -201,6 +201,12 @@ pub(crate) fn compile_codegen_unit(
             }
 
             // Create the llvm.used variable.
+            if cx.sess().opts.unstable_opts.preempt_emit_causes {
+                let preempt_cause_globals = cx.preempt_cause_globals.as_ref().map(|globals| {
+                    std::mem::take(&mut *globals.borrow_mut())
+                });
+                cx.used_statics.extend(preempt_cause_globals.into_iter().flatten());
+            }
             if !cx.used_statics.is_empty() {
                 cx.create_used_variable_impl(c"llvm.used", &cx.used_statics);
             }

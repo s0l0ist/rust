@@ -9,7 +9,7 @@ use crate::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use crate::ptr::{self, NonNull};
 
 #[doc(hidden)]
-#[allow_internal_unstable(thread_local_internals)]
+#[allow_internal_unstable(thread_local_internals, stmt_expr_attributes, preempt_uninstrumented)]
 #[allow_internal_unsafe]
 #[unstable(feature = "thread_local_internals", issue = "none")]
 #[rustc_macro_transparency = "semiopaque"]
@@ -31,7 +31,7 @@ pub macro thread_local_inner {
         // user provided type or type alias with a matching name. Please update the shadowing test
         // in `tests/thread.rs` if these types are renamed.
         unsafe {
-            $crate::thread::LocalKey::new(|__rust_std_internal_init| {
+            $crate::thread::LocalKey::new(#[preempt_uninstrumented] |__rust_std_internal_init| {
                 static __RUST_STD_INTERNAL_VAL: $crate::thread::local_impl::Storage<$t, {
                     $({
                         // Ensure that attributes have valid syntax
@@ -187,13 +187,20 @@ impl<T: 'static, const ALIGN: usize> Storage<T, ALIGN> {
     #[cold]
     unsafe fn try_initialize(
         key: Key,
-        ptr: *mut Value<T>,
+        _observed: *mut Value<T>,
         i: Option<&mut Option<T>>,
         f: impl FnOnce() -> T,
     ) -> *const T {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
+        let ptr = unsafe { get(key) } as *mut Value<T>;
         if ptr.addr() == 1 {
             // destructor is running
             return ptr::null();
+        }
+        if !ptr.is_null() {
+            // Another task initialized the slot before deferral took effect.
+            return unsafe { &(*ptr).value };
         }
 
         let value = AlignedSystemBox::<T, ALIGN>::new(Value {
@@ -237,6 +244,8 @@ unsafe extern "C" fn destroy_value<T: 'static, const ALIGN: usize>(ptr: *mut u8)
     // Note that to prevent an infinite loop we reset it back to null right
     // before we return from the destructor ourselves.
     abort_on_dtor_unwind(|| {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         let ptr = unsafe { AlignedSystemBox::<T, ALIGN>::from_raw(ptr as *mut Value<T>) };
         let key = ptr.key;
         // SAFETY: `key` is the TLS key `ptr` was stored under.
@@ -288,7 +297,6 @@ impl LocalPointer {
     pub fn get(&'static self) -> *mut () {
         unsafe { get(self.key.force()) as *mut () }
     }
-
     pub fn set(&'static self, p: *mut ()) {
         unsafe { set(self.key.force(), p as *mut u8) }
     }

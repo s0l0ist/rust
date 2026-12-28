@@ -1624,6 +1624,9 @@ pub struct Ref<'b, T: ?Sized + 'b> {
     borrow: BorrowRef<'b>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for Ref<'_, T> {}
+
 #[stable(feature = "rust1", since = "1.0.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
 const impl<T: ?Sized> Deref for Ref<'_, T> {
@@ -2107,6 +2110,9 @@ pub struct RefMut<'b, T: ?Sized + 'b> {
     // `NonNull` is covariant over `T`, so we need to reintroduce invariance.
     marker: PhantomData<&'b mut T>,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for RefMut<'_, T> {}
 
 #[stable(feature = "rust1", since = "1.0.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]

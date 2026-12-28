@@ -47,7 +47,6 @@ impl DwarfReader {
         }
         result
     }
-
     pub unsafe fn read_sleb128(&mut self) -> i64 {
         let mut shift: u32 = 0;
         let mut result: u64 = 0;

@@ -1470,7 +1470,23 @@ impl<'tcx> EncodeContext<'tcx> {
         let attr_iter = tcx
             .hir_attrs(tcx.local_def_id_to_hir_id(def_id))
             .iter()
-            .filter(|attr| analyze_attr(*attr, &mut state));
+            .filter(|attr| {
+                if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+                    && matches!(
+                        attr,
+                        Attribute::Parsed(
+                            AttributeKind::RustcPreemptBoundary(..)
+                                | AttributeKind::RustcPreemptRoot(..)
+                                | AttributeKind::RustcPreemptRuntime(..)
+                                | AttributeKind::PreemptUninstrumented { .. }
+                        )
+                    )
+                {
+                    false
+                } else {
+                    analyze_attr(*attr, &mut state)
+                }
+            });
 
         self.table_writer().attributes(def_id, attr_iter);
 
@@ -1941,15 +1957,40 @@ impl<'tcx> EncodeContext<'tcx> {
     }
 
     fn encode_mir(&mut self) {
+        let tcx = self.tcx;
         if self.is_proc_macro {
             return;
         }
 
-        let tcx = self.tcx;
         // skip reachable_set calculation when not doing codegen. It is only used when checking
         // whether something could be monomorphized downstream
         let reachable_set =
             tcx.sess.opts.output_types.should_codegen().then(|| tcx.reachable_set(()));
+
+        if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
+            for &local_def_id in tcx.mir_keys(()) {
+                let is_exported = reachable_set.as_ref().map_or_else(
+                    || tcx.effective_visibilities(()).is_reachable(local_def_id),
+                    |set| set.contains(&local_def_id),
+                );
+                if is_exported
+                    && matches!(tcx.def_kind(local_def_id), DefKind::AssocFn | DefKind::Fn)
+                    && tcx.generics_of(local_def_id.to_def_id()).count() == 0
+                    && tcx.is_mir_available(local_def_id.to_def_id())
+                {
+                    let instance = rustc_middle::ty::Instance::mono(tcx, local_def_id.to_def_id());
+                    let summary = if reachable_set.is_some() {
+                        rustc_middle::middle::preempt::lookup_codegen_summary(tcx, instance)
+                    } else {
+                        tcx.preempt_mono_summary(instance)
+                    };
+                    self.table_writer().preempt_export_summary(
+                        local_def_id,
+                        summary,
+                    );
+                }
+            }
+        }
 
         let keys_and_jobs = tcx.mir_keys(()).iter().filter_map(|&def_id| {
             let (encode_const, encode_opt) = should_encode_mir(tcx, reachable_set, def_id);

@@ -331,6 +331,9 @@ pub struct Rc<
     alloc: A,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized, A: Allocator> !core::marker::PreemptValue for Rc<T, A> {}
+
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: ?Sized, A: Allocator> !Send for Rc<T, A> {}
 
@@ -3373,6 +3376,9 @@ pub struct Weak<
     ptr: NonNull<RcInner<T>>,
     alloc: A,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized, A: Allocator> !core::marker::PreemptValue for Weak<T, A> {}
 
 #[stable(feature = "rc_weak", since = "1.4.0")]
 impl<T: ?Sized, A: Allocator> !Send for Weak<T, A> {}

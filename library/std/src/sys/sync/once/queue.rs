@@ -59,11 +59,12 @@ use crate::cell::Cell;
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use crate::sync::atomic::{Atomic, AtomicBool, AtomicPtr};
 use crate::sync::once::OnceExclusiveState;
+#[cfg(preempt_compiler)]
+use crate::sys::preempt;
 use crate::thread::{self, Thread};
 use crate::{fmt, mem, ptr, sync as public};
 
 type StateAndQueue = *mut ();
-
 pub struct Once {
     state_and_queue: Atomic<*mut ()>,
 }
@@ -197,6 +198,8 @@ impl Once {
                     panic!("Once instance has previously been poisoned");
                 }
                 POISONED | INCOMPLETE => {
+                    #[cfg(preempt_compiler)]
+                    let defer = preempt::DeferGuard::new();
                     // Try to register this thread as the one RUNNING.
                     if let Err(new) = self.state_and_queue.compare_exchange_weak(
                         current,
@@ -204,12 +207,14 @@ impl Once {
                         Acquire,
                         Acquire,
                     ) {
+                        #[cfg(preempt_compiler)]
+                        drop(defer);
                         current = new;
                         continue;
                     }
 
                     // `waiter_queue` will manage other waiting threads, and
-                    // wake them up on drop.
+                    // wake them up on drop before `defer` exits deferral.
                     let mut waiter_queue = WaiterQueue {
                         state_and_queue: &self.state_and_queue,
                         set_state_on_drop_to: ptr::without_provenance_mut(POISONED),
@@ -245,7 +250,6 @@ impl Drop for PanicGuard {
         rtabort!("tried to drop node in intrusive list.");
     }
 }
-
 fn wait(
     state_and_queue: &Atomic<*mut ()>,
     mut current: StateAndQueue,
@@ -269,6 +273,9 @@ fn wait(
         // Update the node for our current thread.
         node.next.set(queue);
 
+        #[cfg(preempt_compiler)]
+        let defer = preempt::DeferGuard::new();
+
         // Try to slide in the node at the head of the linked list, making sure
         // that another thread didn't just replace the head of the linked list.
         if let Err(new) = state_and_queue.compare_exchange_weak(
@@ -277,6 +284,8 @@ fn wait(
             Release,
             Acquire,
         ) {
+            #[cfg(preempt_compiler)]
+            drop(defer);
             current = new;
             continue;
         }
@@ -303,7 +312,10 @@ fn wait(
         // The node was removed from the queue, disarm the guard.
         mem::forget(guard);
 
-        return state_and_queue.load(Acquire);
+        let next = state_and_queue.load(Acquire);
+        #[cfg(preempt_compiler)]
+        drop(defer);
+        return next;
     }
 }
 

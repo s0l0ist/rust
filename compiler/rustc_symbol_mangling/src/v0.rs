@@ -56,6 +56,22 @@ pub(super) fn mangle<'tcx>(
         ty::InstanceKind::Shim(ty::ShimKind::Reify(_, Some(ReifyReason::Vtable))) => {
             Some("reify_vtable")
         }
+        ty::InstanceKind::Shim(ty::ShimKind::Reify(
+            _,
+            Some(ReifyReason::PreemptIndirect { poison: false, track_caller: false }),
+        )) => Some("reify_preempt"),
+        ty::InstanceKind::Shim(ty::ShimKind::Reify(
+            _,
+            Some(ReifyReason::PreemptIndirect { poison: true, track_caller: false }),
+        )) => Some("reify_preempt_poison"),
+        ty::InstanceKind::Shim(ty::ShimKind::Reify(
+            _,
+            Some(ReifyReason::PreemptIndirect { poison: false, track_caller: true }),
+        )) => Some("reify_preempt_tc"),
+        ty::InstanceKind::Shim(ty::ShimKind::Reify(
+            _,
+            Some(ReifyReason::PreemptIndirect { poison: true, track_caller: true }),
+        )) => Some("reify_preempt_poison_tc"),
 
         // FIXME(async_closures): This shouldn't be needed when we fix
         // `Instance::ty`/`Instance::def_id`.

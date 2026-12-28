@@ -1946,3 +1946,87 @@ LLVMRustSpecialCaseListInSectionBlame(LLVMSpecialCaseListRef List,
   OutSan->FileIdx = San.first;
   OutSan->LineNo = San.second;
 }
+
+extern "C" void LLVMRustSetSyncScopeSingleThread(LLVMValueRef Inst) {
+  llvm::Instruction *I = llvm::unwrap<llvm::Instruction>(Inst);
+  if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(I)) {
+    LI->setSyncScopeID(llvm::SyncScope::SingleThread);
+  } else if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(I)) {
+    SI->setSyncScopeID(llvm::SyncScope::SingleThread);
+  } else if (auto *FI = llvm::dyn_cast<llvm::FenceInst>(I)) {
+    FI->setSyncScopeID(llvm::SyncScope::SingleThread);
+  } else if (auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(I)) {
+    RMW->setSyncScopeID(llvm::SyncScope::SingleThread);
+  } else if (auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(I)) {
+    CX->setSyncScopeID(llvm::SyncScope::SingleThread);
+  }
+}
+
+extern "C" void LLVMRustAttachPreemptMarker(LLVMValueRef Inst,
+                                            const char *Kind,
+                                            size_t KindLen) {
+  llvm::Instruction *I = llvm::unwrap<llvm::Instruction>(Inst);
+  if (auto *CB = llvm::dyn_cast<llvm::CallBase>(I)) {
+    CB->setCannotMerge();
+  }
+  if (KindLen == 0) {
+    return;
+  }
+  llvm::LLVMContext &Ctx = I->getContext();
+  unsigned MDKind = Ctx.getMDKindID("rust.preempt.marker");
+  llvm::Metadata *Ops[] = {
+      llvm::MDString::get(Ctx, llvm::StringRef(Kind, KindLen))};
+  I->setMetadata(MDKind, llvm::MDNode::get(Ctx, Ops));
+}
+
+extern "C" void LLVMRustMarkPreemptSafeRange(LLVMBasicBlockRef BBRef,
+                                             LLVMValueRef AfterInst,
+                                             const char *SectionName,
+                                             size_t SectionNameLen,
+                                             bool EmitPCSections) {
+  (void)EmitPCSections;
+  llvm::BasicBlock *BB = llvm::unwrap(BBRef);
+  if (BB->empty())
+    return;
+
+  llvm::BasicBlock::iterator It = BB->begin();
+  if (AfterInst) {
+    llvm::Instruction *After = llvm::unwrap<llvm::Instruction>(AfterInst);
+    if (After->getParent() == BB) {
+      It = std::next(After->getIterator());
+    }
+  }
+
+  llvm::LLVMContext &Ctx = BB->getContext();
+  unsigned SafePointMDKind = Ctx.getMDKindID("rust.preempt.safepoint");
+  llvm::Metadata *Ops[] = {
+      llvm::MDString::get(Ctx, llvm::StringRef(SectionName, SectionNameLen))};
+  llvm::MDNode *MD = llvm::MDNode::get(Ctx, Ops);
+
+  for (auto End = BB->end(); It != End; ++It) {
+    llvm::Instruction &I = *It;
+    if (I.isEHPad() || llvm::isa<llvm::PHINode>(&I) ||
+        llvm::isa<llvm::AllocaInst>(&I) || llvm::isa<llvm::FenceInst>(&I) ||
+        llvm::isa<llvm::AtomicRMWInst>(&I) ||
+        llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
+        llvm::isa<llvm::CallBase>(&I) || llvm::isa<llvm::ResumeInst>(&I) ||
+        llvm::isa<llvm::CleanupReturnInst>(&I) ||
+        llvm::isa<llvm::CatchReturnInst>(&I) ||
+        llvm::isa<llvm::CatchSwitchInst>(&I) ||
+        llvm::isa<llvm::UnreachableInst>(&I)) {
+      continue;
+    }
+    if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+      if (LI->isVolatile() ||
+          (LI->isAtomic() &&
+           LI->getSyncScopeID() != llvm::SyncScope::SingleThread))
+        continue;
+    } else if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+      if (SI->isVolatile() ||
+          (SI->isAtomic() &&
+           SI->getSyncScopeID() != llvm::SyncScope::SingleThread))
+        continue;
+    }
+    I.setMetadata(SafePointMDKind, MD);
+  }
+}

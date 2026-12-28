@@ -68,20 +68,30 @@ impl Thread {
             0,
         )
         .map_err(|code| io::Error::from_raw_os_error(code as i32))?;
-
         #[inline(never)]
+        #[cfg_attr(preempt_compiler, rustc_preempt_boundary)]
         fn rust_main_thread_not_inlined(init: Box<ThreadInit>) {
-            let rust_start = init.init();
+            let rust_start = {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                init.init()
+            };
+            #[cfg(preempt_compiler)]
+            crate::sync::preempt::clear_poison();
             rust_start();
         }
-
+        #[cfg_attr(preempt_compiler, rustc_preempt_boundary)]
         unsafe extern "C" fn thread_start(
             data: *mut usize,
             guard_page_pre: usize,
             stack_size: usize,
         ) -> ! {
             // SAFETY: we are simply recreating the box that was leaked earlier.
-            let init = unsafe { Box::from_raw(data as *mut ThreadInit) };
+            let init = {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                unsafe { Box::from_raw(data as *mut ThreadInit) }
+            };
 
             // Run the main thread with an inline(never) barrier to prevent
             // dealloc calls from being reordered to after the TLS has been destroyed.
@@ -91,6 +101,8 @@ impl Thread {
 
             // Destroy TLS, which will free the TLS page and call the destructor for
             // any thread local storage (if any).
+            #[cfg(preempt_compiler)]
+            let _defer = crate::sys::preempt::DeferGuard::new();
             unsafe {
                 crate::sys::thread_local::key::destroy_tls();
             }

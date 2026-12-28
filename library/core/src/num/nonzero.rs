@@ -33,6 +33,7 @@ use crate::{fmt, intrinsics, ptr, slice, ub_checks};
 )]
 pub impl(self) unsafe trait ZeroablePrimitive: Sized + Copy {
     /// A type like `Self` but with a niche that includes zero.
+    #[rustc_diagnostic_item = "NonZeroInner"]
     type NonZeroInner: Sized + Copy;
 }
 

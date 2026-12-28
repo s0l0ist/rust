@@ -941,6 +941,9 @@ mod desc {
     pub(crate) const parse_codegen_retag_options: &str =
         "either no value or a comma-separated list of settings: `no-precise-im`, `no-precise-pin`";
     pub(crate) const parse_instrument_mcount: &str = "either a boolean (`yes`, `no`, `on`, `off`, etc), or `fentry`, `fentry-record`, `fentry-nop-record` on supported targets";
+    pub(crate) const parse_preempt_mode: &str =
+        "`off`, `on` (alias for `async`), `sync`, `async`, or `hybrid`";
+    pub(crate) const parse_preempt_diagnostics: &str = "`none`, `summary`, or `detailed`";
     pub(crate) const parse_instrument_xray: &str = "either a boolean (`yes`, `no`, `on`, `off`, etc), or a comma separated list of settings: `always` or `never` (mutually exclusive), `ignore-loops`, `instruction-threshold=N`, `skip-entry`, `skip-exit`";
     pub(crate) const parse_unpretty: &str = "`string` or `string=string`";
     pub(crate) const parse_treat_err_as_bug: &str = "either no value or a non-negative number";
@@ -1796,6 +1799,31 @@ pub mod parse {
             _ => {
                 return false;
             }
+        }
+        true
+    }
+
+    pub(crate) fn parse_preempt_mode(slot: &mut PreemptMode, v: Option<&str>) -> bool {
+        match v {
+            Some("off") => *slot = PreemptMode::Off,
+            Some("on") | None => *slot = PreemptMode::Async,
+            Some("sync") => *slot = PreemptMode::Sync,
+            Some("async") => *slot = PreemptMode::Async,
+            Some("hybrid") => *slot = PreemptMode::Hybrid,
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn parse_preempt_diagnostics(
+        slot: &mut PreemptDiagnostics,
+        v: Option<&str>,
+    ) -> bool {
+        match v {
+            Some("none") => *slot = PreemptDiagnostics::None,
+            Some("summary") => *slot = PreemptDiagnostics::Summary,
+            Some("detailed") => *slot = PreemptDiagnostics::Detailed,
+            _ => return false,
         }
         true
     }
@@ -2913,6 +2941,16 @@ options! {
         "use a more precise version of drop elaboration for matches on enums (default: yes). \
         This results in better codegen, but has caused miscompilations on some tier 2 platforms. \
         See #77382 and #74551."),
+    preempt_diagnostics: PreemptDiagnostics = (PreemptDiagnostics::None, parse_preempt_diagnostics, [TRACKED],
+        "emit conservative preemption-safety classification diagnostics (`none`, `summary`, `detailed`; default: none)"),
+    preempt_emit_causes: bool = (false, parse_bool, [TRACKED],
+        "emit `.preempt_causes` runtime deferral-cause attribution metadata (default: no)"),
+    preempt_mode: PreemptMode = (PreemptMode::Off, parse_preempt_mode, [TRACKED],
+        "enable compiler-assisted conservative preemption (`off`, `on`, `sync`, `async`, `hybrid`; default: off)"),
+    preempt_poll_budget: usize = (0, parse_number, [TRACKED],
+        "loop iteration stride for compiler-inserted synchronous preemption polls (0 = every eligible backedge)"),
+    preempt_summary_report: Option<PathBuf> = (None, parse_opt_pathbuf, [TRACKED],
+        "append per-function preemption analysis summaries as JSONL to the given file path"),
     #[rustc_lint_opt_deny_field_access("use `Session::print_codegen_stats` instead of this field")]
     print_codegen_stats: bool = (false, parse_bool, [UNTRACKED],
         "print codegen statistics (default: no)"),

@@ -13,6 +13,7 @@ pub type TryLockResult<Guard> = Result<Guard, WouldBlock>;
 
 /// A lock could not be acquired at this time because the operation would otherwise block.
 #[unstable(feature = "sync_nonpoison", issue = "134645")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "WouldBlock")]
 pub struct WouldBlock;
 
 #[unstable(feature = "sync_nonpoison", issue = "134645")]

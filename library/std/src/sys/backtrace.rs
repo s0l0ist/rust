@@ -40,8 +40,21 @@ impl BacktraceLock<'_> {
         }
         impl fmt::Display for DisplayBacktrace {
             fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+                #[cfg(preempt_compiler)]
+                {
+                let was_poisoned = core::sync::preempt::check_poll_boundary_depth().1;
                 // SAFETY: the backtrace lock is held
-                unsafe { _print_fmt(fmt, self.format) }
+                let res = unsafe { _print_fmt(fmt, self.format) };
+                if !was_poisoned {
+                    let _ = core::sync::preempt::clear_poison();
+                }
+                res
+                }
+                #[cfg(not(preempt_compiler))]
+                {
+                    // SAFETY: the backtrace lock is held
+                    unsafe { _print_fmt(fmt, self.format) }
+                }
             }
         }
         write!(w, "{}", DisplayBacktrace { format })

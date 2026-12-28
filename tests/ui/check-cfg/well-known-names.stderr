@@ -13,6 +13,8 @@ LL | #[cfg(list_all_well_known_cfgs)]
 `miri`
 `overflow_checks`
 `panic`
+`preempt_compiler`
+`preempt_mode`
 `proc_macro`
 `relocation_model`
 `rust_analyzer`

@@ -104,6 +104,8 @@ where
             hook: Box::new(move |thread| Box::new(hook(thread))),
             next: None,
         });
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         let mut hooks = h.take();
         new_first.next = hooks.first.take();
         hooks.first = Some(UniqueArc::into_arc(new_first));
@@ -116,14 +118,42 @@ where
 /// Called on the parent thread.
 ///
 /// Returns the functions to be called on the newly spawned thread.
+#[cfg(preempt_compiler)]
+fn take_spawn_hooks_snapshot() -> Option<SpawnHooks> {
+    fn clone_hooks(hooks: &Cell<SpawnHooks>) -> SpawnHooks {
+        let snapshot = hooks.take();
+        hooks.set(snapshot.clone());
+        snapshot
+    }
+    SPAWN_HOOKS.try_with(clone_hooks).ok()
+}
+
+#[cfg(preempt_compiler)]
+fn install_spawn_hooks(hooks: SpawnHooks) {
+    SPAWN_HOOKS.set(hooks);
+}
+
+#[cfg(not(preempt_compiler))]
 pub(super) fn run_spawn_hooks(thread: &Thread) -> ChildSpawnHooks {
-    // Get a snapshot of the spawn hooks.
-    // (Increments the refcount to the first node.)
     if let Ok(hooks) = SPAWN_HOOKS.try_with(|hooks| {
         let snapshot = hooks.take();
         hooks.set(snapshot.clone());
         snapshot
     }) {
+        let to_run: Vec<_> = iter::successors(hooks.first.as_deref(), |hook| hook.next.as_deref())
+            .map(|hook| (hook.hook)(thread))
+            .collect();
+        ChildSpawnHooks { hooks, to_run }
+    } else {
+        ChildSpawnHooks::default()
+    }
+}
+
+#[cfg(preempt_compiler)]
+pub(super) fn run_spawn_hooks(thread: &Thread) -> ChildSpawnHooks {
+    // Get a snapshot of the spawn hooks.
+    // (Increments the refcount to the first node.)
+    if let Some(hooks) = take_spawn_hooks_snapshot() {
         // Iterate over the hooks, run them, and collect the results in a vector.
         let to_run: Vec<_> = iter::successors(hooks.first.as_deref(), |hook| hook.next.as_deref())
             .map(|hook| (hook.hook)(thread))
@@ -151,6 +181,9 @@ pub(super) struct ChildSpawnHooks {
 impl ChildSpawnHooks {
     // This is run on the newly spawned thread, directly at the start.
     pub(super) fn inherit_and_run(self) {
+        #[cfg(preempt_compiler)]
+        install_spawn_hooks(self.hooks);
+        #[cfg(not(preempt_compiler))]
         SPAWN_HOOKS.set(self.hooks);
         for run in self.to_run {
             run();

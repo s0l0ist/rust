@@ -1076,6 +1076,10 @@ Tests for `-Zpointer-authentication` compiler flag.
 
 Exercises on some unsafe precondition checks.
 
+## `tests/ui/preempt/`
+
+Tests for compiler-assisted conservative preemption (`-Z preempt-mode`).
+
 ## `tests/ui/print-request/`
 
 Tests on `--print` compiler flag. See [print options | The rustc book](https://doc.rust-lang.org/rustc/command-line-arguments/print-options.html).

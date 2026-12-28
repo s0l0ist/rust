@@ -108,6 +108,56 @@ impl NoArgsAttributeParser for ColdParser {
     const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::Cold;
 }
 
+pub(crate) struct PreemptUninstrumentedParser;
+
+impl SingleAttributeParser for PreemptUninstrumentedParser {
+    const PATH: &[Symbol] = &[sym::preempt_uninstrumented];
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
+        // tidy-alphabetical-start
+        Allow(Target::Closure),
+        Allow(Target::Crate),
+        Allow(Target::Fn),
+        Allow(Target::Impl { of_trait: false }),
+        Allow(Target::Impl { of_trait: true }),
+        Allow(Target::Method(MethodKind::Inherent)),
+        Allow(Target::Method(MethodKind::Trait { body: true })),
+        Allow(Target::Method(MethodKind::TraitImpl)),
+        Allow(Target::Mod),
+        // tidy-alphabetical-end
+    ]);
+    const TEMPLATE: AttributeTemplate = template!(Word, List: &["trampoline"]);
+    const STABILITY: AttributeStability = unstable!(preempt_uninstrumented);
+
+    fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
+        match args {
+            ArgParser::NoArgs => Some(AttributeKind::PreemptUninstrumented {
+                span: cx.attr_span,
+                trampoline: false,
+            }),
+            ArgParser::List(list) => {
+                let item = cx.expect_single(list)?;
+                let Some(meta) = item.meta_item_no_args() else {
+                    cx.adcx().expected_specific_argument(item.span(), &[sym::trampoline]);
+                    return None;
+                };
+                if meta.path().word_sym() != Some(sym::trampoline) {
+                    cx.adcx().expected_specific_argument(item.span(), &[sym::trampoline]);
+                    return None;
+                }
+                Some(AttributeKind::PreemptUninstrumented {
+                    span: cx.attr_span,
+                    trampoline: true,
+                })
+            }
+            ArgParser::NameValue(_) => {
+                let inner_span = cx.inner_span;
+                cx.adcx().expected_list_or_no_args(inner_span);
+                None
+            }
+        }
+    }
+}
+
 pub(crate) struct CoverageParser;
 
 impl SingleAttributeParser for CoverageParser {

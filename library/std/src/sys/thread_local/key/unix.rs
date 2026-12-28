@@ -37,6 +37,7 @@ fn fail() -> ! {
 }
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn set(key: Key, value: *mut u8) {
     let r = unsafe { libc::pthread_setspecific(key, value as *mut _) };
     // May happen on memory exhaustion
@@ -47,6 +48,7 @@ pub unsafe fn set(key: Key, value: *mut u8) {
 
 #[inline]
 #[cfg(any(not(target_thread_local), test))]
+#[rustc_preempt_root(tls)]
 pub unsafe fn get(key: Key) -> *mut u8 {
     unsafe { libc::pthread_getspecific(key) as *mut u8 }
 }

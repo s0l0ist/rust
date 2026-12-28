@@ -24,7 +24,6 @@ use crate::sys::weak::weak;
 use crate::thread::ThreadInit;
 use crate::time::Duration;
 use crate::{cmp, io, ptr, sys};
-
 pub const DEFAULT_MIN_STACK_SIZE: usize = cfg_select! {
     target_os = "l4re" => 1024 * 1024,
     target_os = "vxworks" => 256 * 1024,
@@ -111,24 +110,37 @@ impl Thread {
             drop(Box::from_raw(data));
             Err(io::Error::from_raw_os_error(ret))
         };
-
+        #[cfg_attr(preempt_compiler, rustc_preempt_boundary)]
         extern "C" fn thread_start(data: *mut libc::c_void) -> *mut libc::c_void {
             unsafe {
-                // SAFETY: we are simply recreating the box that was leaked earlier.
-                let init = Box::from_raw(data as *mut ThreadInit);
-                let rust_start = init.init();
+                let (rust_start, handler) = {
+                    #[cfg(preempt_compiler)]
+                    let _defer = crate::sys::preempt::DeferGuard::new();
+                    // SAFETY: we are simply recreating the box that was leaked earlier.
+                    let init = Box::from_raw(data as *mut ThreadInit);
+                    let rust_start = init.init();
 
-                // Now that the thread information is set, set up our stack
-                // overflow handler – if that is required by the current platform.
-                #[cfg(target_family = "unix")]
-                let _handler = crate::sys::pal::stack_overflow::Handler::new();
+                    // Now that the thread information is set, set up our stack
+                    // overflow handler – if that is required by the current platform.
+                    #[cfg(target_family = "unix")]
+                    let handler = crate::sys::pal::stack_overflow::Handler::new();
+                    #[cfg(not(target_family = "unix"))]
+                    let handler = ();
+                    (rust_start, handler)
+                };
 
+                #[cfg(preempt_compiler)]
+                crate::sync::preempt::clear_poison();
                 rust_start();
+                {
+                    #[cfg(preempt_compiler)]
+                    let _defer = crate::sys::preempt::DeferGuard::new();
+                    drop(handler);
+                }
             }
             ptr::null_mut()
         }
     }
-
     pub fn join(self) {
         let id = self.into_id();
         let ret = unsafe { libc::pthread_join(id, ptr::null_mut()) };
@@ -139,7 +151,6 @@ impl Thread {
     pub fn id(&self) -> libc::pthread_t {
         self.id
     }
-
     pub fn into_id(self) -> libc::pthread_t {
         ManuallyDrop::new(self).id
     }
@@ -344,7 +355,6 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
         }
     }
 }
-
 pub fn current_os_id() -> Option<u64> {
     // Most Unix platforms have a way to query an integer ID of the current thread, all with
     // slightly different spellings.

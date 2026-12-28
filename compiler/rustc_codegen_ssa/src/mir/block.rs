@@ -1074,6 +1074,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                             result_layout,
                             result_place,
                             source_info,
+                            helper.bb,
                         );
 
                         if let IntrinsicResult::Operand(op_val) = intrinsic_result {
@@ -1160,6 +1161,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                             generic_args.no_bound_vars().unwrap(),
                         )
                         .unwrap();
+                        let instance =
+                            rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                                bx.tcx(),
+                                instance,
+                            );
 
                         (
                             None,
@@ -1588,6 +1594,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                             args.no_bound_vars().unwrap(),
                         )
                         .unwrap();
+                        let instance =
+                            rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                                bx.tcx(),
+                                instance,
+                            );
 
                         InlineAsmOperandRef::Const {
                             value: Scalar::from_pointer(
@@ -1656,6 +1667,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             self.codegen_stmt_debuginfos(bx, &data.after_last_stmt_debuginfos);
 
             let merging_succ = self.codegen_terminator(bx, bb, &data.terminator);
+
             if let MergingSucc::False = merging_succ {
                 break;
             }
@@ -2219,7 +2231,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
 
     /// Returns the landing/cleanup pad wrapper around the given basic block.
     // FIXME(eddyb) rename this to `eh_pad_for`.
-    fn landing_pad_for(&mut self, bb: mir::BasicBlock) -> Bx::BasicBlock {
+    pub(super) fn landing_pad_for(&mut self, bb: mir::BasicBlock) -> Bx::BasicBlock {
         if let Some(landing_pad) = self.landing_pads[bb] {
             return landing_pad;
         }

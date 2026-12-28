@@ -68,6 +68,25 @@ pub enum SynchronizationScope {
     CrossThread,
 }
 
+/// Boundary marker attached to compiler-emitted preemption deferral barriers so
+/// post-optimization LLVM passes can strip unsafe async safe-point metadata after inlining.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PreemptMarkerKind {
+    Enter,
+    Exit,
+    Poison,
+}
+
+impl PreemptMarkerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::Exit => "exit",
+            Self::Poison => "poison",
+        }
+    }
+}
+
 // FIXME(mw): Anything that is produced via DepGraph::with_task() must implement
 //            the StableHash trait. Normally DepGraph::with_task() calls are
 //            hidden behind queries, but CGU creation is a special case in two

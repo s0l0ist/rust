@@ -2,7 +2,6 @@ use super::super::cvt_nz;
 use crate::io::Error;
 use crate::pin::{Pin, pin};
 use crate::sys::helpers::COpaque;
-
 pub struct Mutex {
     inner: COpaque<libc::pthread_mutex_t>,
 }

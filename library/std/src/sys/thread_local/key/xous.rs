@@ -133,6 +133,7 @@ pub fn create(dtor: Option<Dtor>) -> Key {
 }
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn set(key: Key, value: *mut u8) {
     rtassert!((key < 1022) && (key >= 1));
     let table = tls_table();
@@ -140,6 +141,7 @@ pub unsafe fn set(key: Key, value: *mut u8) {
 }
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn get(key: Key) -> *mut u8 {
     rtassert!((key < 1022) && (key >= 1));
     let table = tls_table();

@@ -1173,7 +1173,6 @@ impl<T: ?Sized> Drop for MappedRwLockWriteGuard<'_, T> {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         // SAFETY: the conditions of `RwLockReadGuard::new` were satisfied when created.
         unsafe { self.data.as_ref() }
@@ -1183,7 +1182,6 @@ impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         // SAFETY: the conditions of `RwLockWriteGuard::new` were satisfied when created.
         unsafe { &*self.lock.data.get() }
@@ -1201,7 +1199,6 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 impl<T: ?Sized> Deref for MappedRwLockReadGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         // SAFETY: the conditions of `RwLockReadGuard::new` were satisfied when the original guard
         // was created, and have been upheld throughout `map` and/or `filter_map`.
@@ -1212,7 +1209,6 @@ impl<T: ?Sized> Deref for MappedRwLockReadGuard<'_, T> {
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 impl<T: ?Sized> Deref for MappedRwLockWriteGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         // SAFETY: the conditions of `RwLockWriteGuard::new` were satisfied when the original guard
         // was created, and have been upheld throughout `map` and/or `filter_map`.
@@ -1284,3 +1280,22 @@ impl<T: ?Sized + fmt::Display> fmt::Display for MappedRwLockWriteGuard<'_, T> {
         (**self).fmt(f)
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: ?Sized + crate::marker::PreemptValue> crate::marker::PreemptValue for RwLock<T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for RwLockReadGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for RwLockReadGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for RwLockWriteGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for RwLockWriteGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for MappedRwLockReadGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for MappedRwLockReadGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for MappedRwLockWriteGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for MappedRwLockWriteGuard<'_, T> {}

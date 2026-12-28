@@ -42,6 +42,7 @@ use crate::time::{Duration, Instant};
 /// }
 /// ```
 #[stable(feature = "rust1", since = "1.0.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "Condvar")]
 pub struct Condvar {
     inner: sys::Condvar,
 }
@@ -508,3 +509,6 @@ impl Default for Condvar {
         Condvar::new()
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl crate::marker::PreemptValue for Condvar {}

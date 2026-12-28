@@ -260,34 +260,52 @@ fn default_hook(info: &PanicHookInfo<'_>) {
 
     let msg = payload_as_str(info.payload());
 
-    let write = #[optimize(size)]
-    |err: &mut dyn crate::io::Write| {
+    #[optimize(size)]
+    fn write_panic_message(
+        name: Option<&str>,
+        location: &Location<'_>,
+        msg: &str,
+        err: &mut dyn crate::io::Write,
+    ) {
+        let name = name.unwrap_or("<unnamed>");
+        let tid = thread::current_os_id();
+
+        // Try to write the panic message to a buffer first to prevent other concurrent outputs
+        // interleaving with it.
+        let mut buffer = [0u8; 512];
+        let mut cursor = crate::io::Cursor::new(&mut buffer[..]);
+        fn write_msg(
+            dst: &mut dyn crate::io::Write,
+            name: &str,
+            tid: u64,
+            location: &Location<'_>,
+            msg: &str,
+        ) -> crate::io::Result<()> {
+            // We add a newline to ensure the panic message appears at the start of a line.
+            writeln!(dst, "\nthread '{name}' ({tid}) panicked at {location}:\n{msg}")
+        }
+
+        if write_msg(&mut cursor, name, tid, location, msg).is_ok() {
+            let pos = cursor.position() as usize;
+            let _ = err.write_all(&buffer[0..pos]);
+        } else {
+            // The message did not fit into the buffer, write it directly instead.
+            let _ = write_msg(err, name, tid, location, msg);
+        }
+    }
+
+    #[optimize(size)]
+    fn write_panic(
+        err: &mut dyn crate::io::Write,
+        backtrace: Option<BacktraceStyle>,
+        location: &Location<'_>,
+        msg: &str,
+    ) {
         // Use a lock to prevent mixed output in multithreading context.
         // Some platforms also require it when printing a backtrace, like `SymFromAddr` on Windows.
         let mut lock = backtrace::lock();
 
-        thread::with_current_name(|name| {
-            let name = name.unwrap_or("<unnamed>");
-            let tid = thread::current_os_id();
-
-            // Try to write the panic message to a buffer first to prevent other concurrent outputs
-            // interleaving with it.
-            let mut buffer = [0u8; 512];
-            let mut cursor = crate::io::Cursor::new(&mut buffer[..]);
-
-            let write_msg = |dst: &mut dyn crate::io::Write| {
-                // We add a newline to ensure the panic message appears at the start of a line.
-                writeln!(dst, "\nthread '{name}' ({tid}) panicked at {location}:\n{msg}")
-            };
-
-            if write_msg(&mut cursor).is_ok() {
-                let pos = cursor.position() as usize;
-                let _ = err.write_all(&buffer[0..pos]);
-            } else {
-                // The message did not fit into the buffer, write it directly instead.
-                let _ = write_msg(err);
-            };
-        });
+        thread::with_current_name(|name| write_panic_message(name, location, msg, err));
 
         static FIRST_PANIC: Atomic<bool> = AtomicBool::new(true);
 
@@ -317,13 +335,18 @@ fn default_hook(info: &PanicHookInfo<'_>) {
             // If backtraces aren't supported or are forced-off, do nothing.
             None => {}
         }
-    };
+    }
 
     if let Ok(Some(local)) = try_set_output_capture(None) {
-        write(&mut *local.lock().unwrap_or_else(|e| e.into_inner()));
+        write_panic(
+            &mut *local.lock().unwrap_or_else(|e| e.into_inner()),
+            backtrace,
+            location,
+            msg,
+        );
         try_set_output_capture(Some(local)).ok();
     } else if let Some(mut out) = panic_output() {
-        write(&mut out);
+        write_panic(&mut out, backtrace, location, msg);
     }
 }
 
@@ -424,37 +447,42 @@ pub mod panic_count {
     // hook is currently executing.
     #[must_use = "MustAbort may not be ignored"]
     pub fn increase(run_panic_hook: bool) -> Option<MustAbort> {
+        fn increase_local(c: &Cell<(usize, bool)>, run_panic_hook: bool) -> Option<MustAbort> {
+            #[cfg(preempt_compiler)]
+            let defer = crate::sys::preempt::DeferGuard::new();
+            let (count, in_panic_hook) = c.get();
+            if in_panic_hook {
+                return Some(MustAbort::PanicInHook);
+            }
+            c.set((count + 1, run_panic_hook));
+            #[cfg(preempt_compiler)]
+            defer.disarm();
+            None
+        }
+
         let global_count = GLOBAL_PANIC_COUNT.fetch_add(1, Ordering::Relaxed);
         if global_count & ALWAYS_ABORT_FLAG != 0 {
             // Do *not* access thread-local state, we might be after a `fork`.
             return Some(MustAbort::AlwaysAbort);
         }
 
-        LOCAL_PANIC_COUNT.with(|c| {
-            let (count, in_panic_hook) = c.get();
-            if in_panic_hook {
-                return Some(MustAbort::PanicInHook);
-            }
-            c.set((count + 1, run_panic_hook));
-            None
-        })
+        LOCAL_PANIC_COUNT.with(|c| increase_local(c, run_panic_hook))
     }
-
     pub fn finished_panic_hook() {
         LOCAL_PANIC_COUNT.with(|c| {
             let (count, _) = c.get();
             c.set((count, false));
         });
     }
-
     pub fn decrease() {
         GLOBAL_PANIC_COUNT.fetch_sub(1, Ordering::Relaxed);
         LOCAL_PANIC_COUNT.with(|c| {
             let (count, _) = c.get();
             c.set((count - 1, false));
         });
+        #[cfg(preempt_compiler)]
+        crate::sys::preempt::exit();
     }
-
     pub fn set_always_abort() {
         GLOBAL_PANIC_COUNT.fetch_or(ALWAYS_ABORT_FLAG, Ordering::Relaxed);
     }
@@ -499,12 +527,14 @@ pub use realstd::rt::panic_count;
 
 /// Invoke a closure, capturing the cause of an unwinding panic if one occurs.
 #[cfg(panic = "immediate-abort")]
+#[rustc_preempt_boundary]
 pub unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn Any + Send>> {
     Ok(f())
 }
 
 /// Invoke a closure, capturing the cause of an unwinding panic if one occurs.
 #[cfg(not(panic = "immediate-abort"))]
+#[rustc_preempt_boundary]
 pub(crate) unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn Any + Send>> {
     union Data<F, R> {
         f: ManuallyDrop<F>,
@@ -549,7 +579,13 @@ pub(crate) unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dy
     // See their safety preconditions for more information
     unsafe {
         return if intrinsics::catch_unwind(do_call, &raw mut data, do_catch) {
-            Err(ManuallyDrop::into_inner(data.p))
+            let payload = ManuallyDrop::into_inner(data.p);
+            // Decrement `LOCAL_PANIC_COUNT` and exit unwinding deferral only
+            // after `catch_unwind` has left `#[rustc_nounwind] do_catch` (and
+            // any C++EH / MSVC SEH catchpad), so a latched preemption yields
+            // synchronously from normal Rust control flow.
+            panic_count::decrease();
+            Err(payload)
         } else {
             Ok(ManuallyDrop::into_inner(data.r))
         };
@@ -566,9 +602,7 @@ pub(crate) unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dy
         // the panic handler `__rust_panic_cleanup`. As such we can only
         // assume it returns the correct thing for `Box::from_raw` to work
         // without undefined behavior.
-        let obj = unsafe { __rust_panic_cleanup(payload) };
-        panic_count::decrease();
-        obj
+        unsafe { __rust_panic_cleanup(payload) }
     }
 
     // SAFETY:
@@ -576,6 +610,7 @@ pub(crate) unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dy
     // Its must contains a valid `f` (type: F) value that can be use to fill
     // `data.r`.
     #[inline]
+    #[rustc_preempt_boundary]
     unsafe fn do_call<F: FnOnce() -> R, R>(data: *mut Data<F, R>) {
         // SAFETY: this is the responsibility of the caller, see above.
         unsafe {
@@ -849,6 +884,7 @@ fn panic_with_hook(
 /// This is the entry point for `resume_unwind`.
 /// It just forwards the payload to the panic runtime.
 #[cfg_attr(panic = "immediate-abort", inline)]
+#[cfg_attr(not(test), rustc_diagnostic_item = "panicking_resume_unwind")]
 pub(crate) fn resume_unwind(payload: Box<dyn Any + Send>) -> ! {
     if let Some(must_abort) = panic_count::increase(false) {
         match must_abort {

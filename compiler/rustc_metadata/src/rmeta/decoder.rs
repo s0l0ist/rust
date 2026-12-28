@@ -23,6 +23,7 @@ use rustc_hir::def_id::{CRATE_DEF_INDEX, LOCAL_CRATE};
 use rustc_hir::definitions::{DefPath, DefPathData};
 use rustc_index::Idx;
 use rustc_middle::middle::lib_features::LibFeatures;
+use rustc_middle::middle::preempt::PreemptSummary;
 use rustc_middle::mir::interpret::{AllocDecodingSession, AllocDecodingState};
 use rustc_middle::ty::codec::{TyDecoder, forward_all_decoder_methods_to};
 use rustc_middle::ty::{RestrictionKind, Visibility};
@@ -1415,6 +1416,18 @@ impl CrateMetadata {
 
     fn is_item_mir_available(&self, id: DefIndex) -> bool {
         self.root.tables.optimized_mir.get(self, id).is_some()
+    }
+
+    pub(crate) fn get_preempt_export_summary(
+        &self,
+        tcx: TyCtxt<'_>,
+        id: DefIndex,
+    ) -> Option<PreemptSummary> {
+        self.root
+            .tables
+            .preempt_export_summary
+            .get(self, id)
+            .map(|lazy| lazy.decode((self, tcx)))
     }
 
     fn get_fn_has_self_parameter(&self, tcx: TyCtxt<'_>, id: DefIndex) -> bool {

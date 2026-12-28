@@ -274,6 +274,9 @@ pub struct Arc<
     alloc: A,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: ?Sized + core::marker::PreemptValue> core::marker::PreemptValue for Arc<T, Global> {}
+
 #[stable(feature = "rust1", since = "1.0.0")]
 unsafe impl<T: ?Sized + Sync + Send, A: Allocator + Send + Sync> Send for Arc<T, A> {}
 #[stable(feature = "rust1", since = "1.0.0")]
@@ -363,6 +366,9 @@ pub struct Weak<
     ptr: NonNull<ArcInner<T>>,
     alloc: A,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: ?Sized + core::marker::PreemptValue> core::marker::PreemptValue for Weak<T, Global> {}
 
 #[stable(feature = "arc_weak", since = "1.4.0")]
 unsafe impl<T: ?Sized + Sync + Send, A: Allocator + Send + Sync> Send for Weak<T, A> {}

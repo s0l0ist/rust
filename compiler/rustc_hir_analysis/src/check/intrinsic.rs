@@ -827,7 +827,11 @@ pub(crate) fn check_intrinsic_type(
             Ty::new_tup(tcx, &[param(0), tcx.types.bool]),
         ),
         sym::atomic_load => (1, 2, vec![Ty::new_imm_ptr(tcx, param(0))], param(0)),
+        sym::atomic_load_singlethread => (1, 1, vec![Ty::new_imm_ptr(tcx, param(0))], param(0)),
         sym::atomic_store => (1, 2, vec![Ty::new_mut_ptr(tcx, param(0)), param(0)], tcx.types.unit),
+        sym::atomic_store_singlethread => {
+            (1, 1, vec![Ty::new_mut_ptr(tcx, param(0)), param(0)], tcx.types.unit)
+        }
 
         sym::atomic_xchg
         | sym::atomic_max
@@ -841,6 +845,12 @@ pub(crate) fn check_intrinsic_type(
         | sym::atomic_or
         | sym::atomic_xor => (2, 1, vec![Ty::new_mut_ptr(tcx, param(0)), param(1)], param(0)),
         sym::atomic_fence | sym::atomic_singlethreadfence => (0, 1, Vec::new(), tcx.types.unit),
+
+        sym::preempt_defer_enter => (0, 0, vec![tcx.types.u32], tcx.types.unit),
+        sym::preempt_defer_exit
+        | sym::preempt_defer_poison
+        | sym::preempt_safepoint_poll
+        | sym::preempt_region_safe => (0, 0, Vec::new(), tcx.types.unit),
 
         sym::return_address => (0, 0, vec![], Ty::new_imm_ptr(tcx, tcx.types.unit)),
 

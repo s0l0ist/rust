@@ -91,6 +91,11 @@ pub struct Thread {
     inner: Pin<Arc<Inner, System>>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl crate::marker::PreemptGuardFree for Thread {}
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl crate::marker::PreemptValue for Thread {}
+
 impl Thread {
     pub(crate) fn new(id: ThreadId, name: Option<String>) -> Thread {
         let name = name.map(ThreadNameString::from);
@@ -135,6 +140,8 @@ impl Thread {
     /// `imp::current_os_id` must not allocate with the global allocator or call
     /// `thread::current`.
     pub(crate) fn set_os_id_to_current(&self) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         if let Some(os_id) = imp::current_os_id() {
             if self.inner.os_id.set(os_id).is_err() {
                 rtabort!("thread OS id already set");
@@ -150,6 +157,8 @@ impl Thread {
     ///
     /// [`park`]: super::park
     pub(crate) unsafe fn park(&self) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         unsafe { self.inner.as_ref().parker().park() }
     }
 
@@ -161,6 +170,8 @@ impl Thread {
     ///
     /// [`park_timeout`]: super::park_timeout
     pub(crate) unsafe fn park_timeout(&self, dur: Duration) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         unsafe { self.inner.as_ref().parker().park_timeout(dur) }
     }
 
@@ -232,6 +243,8 @@ impl Thread {
     /// ```
     #[stable(feature = "thread_id", since = "1.19.0")]
     #[must_use]
+    #[cfg_attr(not(test), rustc_diagnostic_item = "preempt_thread_id_root")]
+    #[rustc_preempt_root(thread_id)]
     pub fn id(&self) -> ThreadId {
         self.inner.id
     }

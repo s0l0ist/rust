@@ -1,6 +1,8 @@
 use crate::cell::{Cell, UnsafeCell};
 use crate::mem::MaybeUninit;
 use crate::ptr;
+#[cfg(preempt_compiler)]
+use crate::sys::preempt;
 use crate::sys::thread_local::{abort_on_dtor_unwind, destructors};
 
 pub unsafe trait DestroyedState: Sized + Copy {
@@ -71,6 +73,8 @@ where
         i: Option<&mut Option<T>>,
         f: impl FnOnce() -> T,
     ) -> *const T {
+        #[cfg(preempt_compiler)]
+        let _defer = preempt::DeferGuard::new();
         match self.state.get() {
             State::Uninitialized => {}
             State::Alive => return self.value.get().cast(),
@@ -112,6 +116,8 @@ where
 unsafe extern "C" fn destroy<T>(ptr: *mut u8) {
     // Print a nice abort message if a panic occurs.
     abort_on_dtor_unwind(|| {
+        #[cfg(preempt_compiler)]
+        let _defer = preempt::DeferGuard::new();
         let storage = unsafe { &*(ptr as *const Storage<T, ()>) };
         if let State::Alive = storage.state.replace(State::Destroyed(())) {
             // SAFETY: we ensured the state was Alive so the value was initialized.

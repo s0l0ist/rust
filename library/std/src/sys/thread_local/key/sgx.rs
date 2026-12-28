@@ -8,11 +8,13 @@ pub fn create(dtor: Option<unsafe extern "C" fn(*mut u8)>) -> Key {
 }
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn set(key: Key, value: *mut u8) {
     Tls::set(AbiKey::from_usize(key), value)
 }
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn get(key: Key) -> *mut u8 {
     Tls::get(AbiKey::from_usize(key))
 }

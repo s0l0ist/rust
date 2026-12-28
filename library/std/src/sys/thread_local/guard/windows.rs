@@ -15,6 +15,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use crate::cell::Cell;
 use crate::ptr;
 use crate::sys::c::{self, FLS_OUT_OF_INDEXES};
+#[cfg(preempt_compiler)]
+use crate::sys::preempt;
 
 pub type Key = u32;
 
@@ -108,6 +110,8 @@ impl Drop for EnableGuard {
 
 /// Set up the current thread to invoke `cleanup` when it finishes.
 pub fn enable() {
+    #[cfg(preempt_compiler)]
+    let _defer = preempt::DeferGuard::new();
     let registered = if cfg!(target_thread_local) {
         #[thread_local]
         static REGISTERED: Cell<bool> = Cell::new(false);
@@ -261,6 +265,9 @@ unsafe extern "system" fn cleanup(_ptr: *const c_void) {
     if is_thread_a_fiber() {
         return;
     }
+
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
 
     unsafe {
         #[cfg(target_thread_local)]

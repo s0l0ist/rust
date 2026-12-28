@@ -22,7 +22,9 @@ use super::misc::MiscCodegenMethods;
 use super::type_::{ArgAbiBuilderMethods, BaseTypeCodegenMethods, LayoutTypeCodegenMethods};
 use super::{CodegenMethods, StaticBuilderMethods};
 use crate::MemFlags;
-use crate::common::{AtomicRmwBinOp, IntPredicate, RealPredicate, SynchronizationScope};
+use crate::common::{
+    AtomicRmwBinOp, IntPredicate, PreemptMarkerKind, RealPredicate, SynchronizationScope,
+};
 use crate::mir::operand::{OperandRef, OperandValue};
 use crate::mir::place::{PlaceRef, PlaceValue};
 
@@ -83,6 +85,16 @@ pub trait BuilderMethods<'a, 'tcx>:
     fn llbb(&self) -> Self::BasicBlock;
 
     fn set_span(&mut self, span: Span);
+
+    fn register_preempt_cause_site(
+        &mut self,
+        span: Span,
+        instance: Instance<'tcx>,
+        cause_kind_val: Self::Value,
+    ) -> Self::Value {
+        let _ = (span, instance);
+        cause_kind_val
+    }
 
     // FIXME(eddyb) replace uses of this with `append_sibling_block`.
     fn append_block(cx: &'a Self::CodegenCx, llfn: Self::Function, name: &str) -> Self::BasicBlock;
@@ -279,6 +291,17 @@ pub trait BuilderMethods<'a, 'tcx>:
         volatile: bool,
         size: Size,
     ) -> Self::Value;
+    fn atomic_load_with_scope(
+        &mut self,
+        ty: Self::Type,
+        ptr: Self::Value,
+        order: AtomicOrdering,
+        volatile: bool,
+        size: Size,
+        _scope: SynchronizationScope,
+    ) -> Self::Value {
+        self.atomic_load(ty, ptr, order, volatile, size)
+    }
     fn load_from_place(&mut self, ty: Self::Type, place: PlaceValue<Self::Value>) -> Self::Value {
         assert_eq!(place.llextra, None);
         self.load(ty, place.llval, place.align)
@@ -358,6 +381,45 @@ pub trait BuilderMethods<'a, 'tcx>:
         volatile: bool,
         size: Size,
     );
+    fn atomic_store_with_scope(
+        &mut self,
+        val: Self::Value,
+        ptr: Self::Value,
+        order: AtomicOrdering,
+        volatile: bool,
+        size: Size,
+        _scope: SynchronizationScope,
+    ) {
+        self.atomic_store(val, ptr, order, volatile, size)
+    }
+
+    /// Emits a compiler-only barrier preventing code motion across preemption boundaries.
+    fn preempt_compiler_barrier(
+        &mut self,
+        _span: Span,
+        _marker: Option<PreemptMarkerKind>,
+        _funclet: Option<&Self::Funclet>,
+    ) {
+        self.atomic_fence(AtomicOrdering::SeqCst, SynchronizationScope::SingleThread);
+    }
+
+    /// Captures the last instruction currently in `bb` so instructions appended during a
+    /// proven-preemptible MIR basic block can be tagged with safe-point metadata.
+    fn preempt_block_checkpoint(&mut self, _bb: Self::BasicBlock) -> Option<Self::Value> {
+        None
+    }
+
+    /// Attaches asynchronous preemption safe-point metadata to eligible instructions emitted
+    /// in `bb` strictly after `after_inst` (or from block start if `None`).
+    fn mark_preempt_safe_range(&mut self, _bb: Self::BasicBlock, _after_inst: Option<Self::Value>) {
+    }
+
+    /// Marks `llfn` as disallowed from retaining asynchronous safe-point metadata even after
+    /// inlining safe callees.
+    fn mark_fn_preempt_no_safepoints(&mut self, _llfn: Self::Function) {}
+
+    /// Marks `llfn` as proven safe for asynchronous preemption.
+    fn mark_fn_preempt_safe(&mut self, _llfn: Self::Function) {}
 
     fn gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value;
     fn inbounds_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {

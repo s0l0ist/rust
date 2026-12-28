@@ -74,6 +74,7 @@ fn override_toml() {
 
     [rust]
     lto = "off"
+    preempt-mode = "sync"
     deny-warnings = true
     download-rustc = false
 
@@ -99,6 +100,7 @@ fn override_toml() {
     let args = [
         "--set=change-id=1",
         "--set=rust.lto=fat",
+        "--set=rust.preempt-mode=async",
         "--set=rust.deny-warnings=false",
         "--set=build.optimized-compiler-builtins=true",
         "--set=build.gdb=\"bar\"",
@@ -123,6 +125,7 @@ fn override_toml() {
         crate::core::config::RustcLto::Fat,
         "setting string value without quotes"
     );
+    assert_eq!(config.rust_preempt_mode.as_deref(), Some("async"));
     assert_eq!(
         config.gdb,
         Some(DebuggerPath::Path("bar".into())),
@@ -363,6 +366,18 @@ fn parse_rust_std_features_empty() {
         .create_config();
     let expected_features: BTreeSet<String> = BTreeSet::new();
     assert_eq!(config.rust_std_features, expected_features);
+}
+
+#[test]
+fn parse_rust_preempt_mode_from_toml() {
+    let config = parse("[rust]\npreempt-mode = \"hybrid\"");
+    assert_eq!(config.rust_preempt_mode.as_deref(), Some("hybrid"));
+}
+
+#[test]
+#[should_panic(expected = "invalid value for `rust.preempt-mode`")]
+fn reject_invalid_rust_preempt_mode() {
+    parse("[rust]\npreempt-mode = \"automatic\"");
 }
 
 #[test]

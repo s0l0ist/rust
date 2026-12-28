@@ -230,7 +230,7 @@ use rustc_middle::ty::{
 };
 use rustc_middle::util::Providers;
 use rustc_session::config::{DebugInfo, EntryFnType, Offload};
-use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug, dummy_spanned, respan, span_bug};
+use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug, dummy_spanned, respan, span_bug, sym};
 use rustc_structures::Limit;
 use tracing::{debug, instrument, trace};
 
@@ -799,6 +799,9 @@ impl<'a, 'tcx> MirVisitor<'tcx> for MirUsedCollector<'a, 'tcx> {
                 if let ty::Closure(def_id, args) = source_ty.kind() {
                     let instance =
                         Instance::resolve_closure(self.tcx, def_id, args, ty::ClosureKind::FnOnce);
+                    let instance = rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                        self.tcx, instance,
+                    );
                     if self.tcx.should_codegen_locally(instance) {
                         self.used_items.push(create_fn_mono_item(self.tcx, instance, span));
                     }
@@ -959,6 +962,12 @@ fn visit_drop_use<'tcx>(
     output: &mut MonoItems<'tcx>,
 ) {
     let instance = Instance::resolve_drop_glue(tcx, ty);
+    let instance = match is_direct_call {
+        DirectCall::Yes => instance,
+        DirectCall::No => {
+            rustc_middle::middle::preempt::wrap_indirect_preempt_instance(tcx, instance)
+        }
+    };
     visit_instance_use(tcx, instance, is_direct_call, source, output);
 }
 
@@ -978,7 +987,9 @@ fn visit_fn_use<'tcx>(
             DirectCall::Yes => ty::Instance::expect_resolve(tcx, typing_env, def_id, args, source),
             DirectCall::No => match ty::Instance::resolve_for_fn_ptr(tcx, typing_env, def_id, args)
             {
-                Some(instance) => instance,
+                Some(instance) => {
+                    rustc_middle::middle::preempt::wrap_indirect_preempt_instance(tcx, instance)
+                }
                 _ => bug!("failed to resolve instance for {ty}"),
             },
         };
@@ -1015,6 +1026,24 @@ fn visit_instance_use<'tcx>(
             let panic_instance = Instance::mono(tcx, def_id);
             if tcx.should_codegen_locally(panic_instance) {
                 output.push(create_fn_mono_item(tcx, panic_instance, source));
+            }
+        } else if let Intrinsic::Rustc(name) = intrinsic.name
+            && let Some(helper_sym) = match name {
+                sym::preempt_defer_enter => Some(sym::preempt_compiler_enter),
+                sym::preempt_defer_exit => Some(sym::preempt_compiler_exit),
+                sym::preempt_defer_poison => Some(sym::preempt_compiler_poison),
+                sym::preempt_safepoint_poll => Some(sym::preempt_compiler_poll_point),
+                _ => None,
+            }
+        {
+            if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+                && !tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+                && let Some(def_id) = tcx.get_diagnostic_item(helper_sym)
+            {
+                let helper_instance = Instance::mono(tcx, def_id);
+                if tcx.should_codegen_locally(helper_instance) {
+                    output.push(create_fn_mono_item(tcx, helper_instance, source));
+                }
             }
         } else if !intrinsic.must_be_overridden
             && (tcx.sess.opts.unstable_opts.force_intrinsic_fallback || !intrinsic_is_replaced)
@@ -1270,7 +1299,10 @@ fn create_mono_items_for_vtable_methods<'tcx>(
                     None
                 }
                 VtblEntry::Method(instance) => {
-                    Some(*instance).filter(|instance| tcx.should_codegen_locally(*instance))
+                    let instance = rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                        tcx, *instance,
+                    );
+                    Some(instance).filter(|instance| tcx.should_codegen_locally(*instance))
                 }
             })
             .map(|item| create_fn_mono_item(tcx, item, source));
@@ -1307,6 +1339,8 @@ fn collect_alloc<'tcx>(tcx: TyCtxt<'tcx>, alloc_id: AllocId, output: &mut MonoIt
             }
         }
         GlobalAlloc::Function { instance, .. } => {
+            let instance =
+                rustc_middle::middle::preempt::wrap_indirect_preempt_instance(tcx, instance);
             if tcx.should_codegen_locally(instance) {
                 trace!("collecting {:?} with {:#?}", alloc_id, instance);
                 output.push(create_fn_mono_item(tcx, instance, DUMMY_SP));
@@ -1443,6 +1477,8 @@ fn visit_mentioned_item<'tcx>(
             if let ty::Closure(def_id, args) = source_ty.kind() {
                 let instance =
                     Instance::resolve_closure(tcx, def_id, args, ty::ClosureKind::FnOnce);
+                let instance =
+                    rustc_middle::middle::preempt::wrap_indirect_preempt_instance(tcx, instance);
                 if tcx.should_codegen_locally(instance) {
                     output.push(create_fn_mono_item(tcx, instance, span));
                 }
@@ -1530,6 +1566,24 @@ fn collect_roots(tcx: TyCtxt<'_>, mode: MonoItemCollectionStrategy) -> Vec<MonoI
         }
 
         collector.push_extra_entry_roots();
+    }
+
+    if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+        && !tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+    {
+        for helper_sym in [
+            sym::preempt_compiler_enter,
+            sym::preempt_compiler_exit,
+            sym::preempt_compiler_poison,
+            sym::preempt_compiler_poll_point,
+        ] {
+            if let Some(helper_did) = tcx.get_diagnostic_item(helper_sym) {
+                let helper_instance = Instance::mono(tcx, helper_did);
+                if tcx.should_codegen_locally(helper_instance) {
+                    roots.push(dummy_spanned(MonoItem::Fn(helper_instance)));
+                }
+            }
+        }
     }
 
     let is_host_metadata = tcx

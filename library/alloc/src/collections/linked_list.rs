@@ -59,6 +59,9 @@ pub struct LinkedList<
     marker: PhantomData<Box<Node<T>, A>>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: core::marker::PreemptValue> core::marker::PreemptValue for LinkedList<T, Global> {}
+
 struct Node<T> {
     next: Option<NonNull<Node<T>>>,
     prev: Option<NonNull<Node<T>>>,

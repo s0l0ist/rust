@@ -250,6 +250,7 @@ use self::Ordering::*;
 use crate::cell::UnsafeCell;
 use crate::hint::spin_loop;
 use crate::intrinsics::AtomicOrdering as AO;
+use crate::marker::PreemptValue;
 use crate::mem::transmute;
 use crate::{fmt, intrinsics};
 
@@ -396,6 +397,40 @@ impl_atomic_primitive!([T] *mut T as Align8<*mut T>, size("ptr"));
 pub struct Atomic<T: AtomicPrimitive> {
     v: UnsafeCell<T::Storage>,
 }
+
+#[cfg(target_has_atomic_load_store = "8")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<bool> {}
+#[cfg(target_has_atomic_load_store = "8")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<i8> {}
+#[cfg(target_has_atomic_load_store = "8")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<u8> {}
+#[cfg(target_has_atomic_load_store = "16")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<i16> {}
+#[cfg(target_has_atomic_load_store = "16")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<u16> {}
+#[cfg(target_has_atomic_load_store = "32")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<i32> {}
+#[cfg(target_has_atomic_load_store = "32")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<u32> {}
+#[cfg(target_has_atomic_load_store = "64")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<i64> {}
+#[cfg(target_has_atomic_load_store = "64")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<u64> {}
+#[cfg(target_has_atomic_load_store = "ptr")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<isize> {}
+#[cfg(target_has_atomic_load_store = "ptr")]
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Atomic<usize> {}
 
 #[stable(feature = "rust1", since = "1.0.0")]
 unsafe impl<T: AtomicPrimitive> Send for Atomic<T> {}

@@ -3,6 +3,7 @@
 #include "llvm-c/Core.h"
 #include "llvm-c/Support.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/Lint.h"
@@ -13,7 +14,11 @@
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRPrinter/IRPrintingPasses.h"
@@ -71,6 +76,236 @@ static codegen::RegisterCodeGenFlags CGF;
 typedef struct LLVMOpaqueTargetMachine *LLVMTargetMachineRef;
 
 DEFINE_STDCXX_CONVERSION_FUNCTIONS(TargetMachine, LLVMTargetMachineRef)
+
+namespace {
+
+bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
+  if (F.hasAvailableExternallyLinkage() ||
+      F.hasFnAttribute("rust-preempt-no-safepoints") ||
+      F.getMetadata(MarkerMDKind)) {
+    return false;
+  }
+  const DataLayout &DL = F.getDataLayout();
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      // Normal cleanup landing pads / invokes in MIR-verified Preemptible
+      // functions only execute while `panic_count::increase()` holds a
+      // runtime deferral guard (`DEFER_DEPTH >= 1`). Catch pads remain
+      // excluded fail-closed.
+      if (I.getMetadata(MarkerMDKind) ||
+          isa<CatchPadInst>(&I) || isa<CatchReturnInst>(&I) ||
+          isa<CatchSwitchInst>(&I) ||
+          isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I) ||
+          isa<FenceInst>(&I)) {
+        return false;
+      }
+
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        if (LI->isVolatile() ||
+            (LI->isAtomic() &&
+             LI->getSyncScopeID() != SyncScope::SingleThread &&
+             DL.getTypeStoreSizeInBits(LI->getType()) > 64))
+          return false;
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (SI->isVolatile() ||
+            (SI->isAtomic() &&
+             SI->getSyncScopeID() != SyncScope::SingleThread &&
+             DL.getTypeStoreSizeInBits(SI->getValueOperand()->getType()) > 64))
+          return false;
+      }
+
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isInlineAsm()) {
+          auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
+          if (!IA || !IA->getAsmString().empty())
+            return false;
+        } else if (const Value *CalledOperand = CB->getCalledOperand()) {
+          if (auto *Callee =
+                  dyn_cast<Function>(CalledOperand->stripPointerCasts())) {
+            StringRef Name = Callee->getName();
+            if (Name.starts_with("__rust_preempt_") ||
+                Name.starts_with("preempt_compiler_") ||
+                (Name.contains("4core4sync7preempt") &&
+                 Name.contains("compiler_")))
+              return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool hasLoopOrNonIntrinsicCall(const Function &F) {
+  DenseMap<const BasicBlock *, uint8_t> Color;
+  SmallVector<std::pair<const BasicBlock *, const_succ_iterator>, 16> Stack;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (!CB->isInlineAsm()) {
+          const Function *Callee = CB->getCalledFunction();
+          if (!Callee || !Callee->isIntrinsic())
+            return true;
+        }
+      }
+    }
+    if (Color.lookup(&BB) != 0)
+      continue;
+    Color[&BB] = 1;
+    Stack.push_back({&BB, succ_begin(&BB)});
+    while (!Stack.empty()) {
+      auto &[Cur, It] = Stack.back();
+      if (It == succ_end(Cur)) {
+        Color[Cur] = 2;
+        Stack.pop_back();
+        continue;
+      }
+      const BasicBlock *Next = *It++;
+      uint8_t NextColor = Color.lookup(Next);
+      if (NextColor == 1)
+        return true;
+      if (NextColor == 0) {
+        Color[Next] = 1;
+        Stack.push_back({Next, succ_begin(Next)});
+      }
+    }
+  }
+  return false;
+}
+
+class PreemptSafePointSanitizePass
+    : public PassInfoMixin<PreemptSafePointSanitizePass> {
+  bool StripMarkers;
+  bool KeepPCSections;
+  const char *SafeSection;
+
+public:
+  PreemptSafePointSanitizePass(bool StripMarkers, bool KeepPCSections,
+                               const char *SafeSection)
+      : StripMarkers(StripMarkers), KeepPCSections(KeepPCSections),
+        SafeSection(SafeSection) {}
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (F.isDeclaration())
+      return PreservedAnalyses::all();
+
+    LLVMContext &Ctx = F.getContext();
+    unsigned MarkerMDKind = Ctx.getMDKindID("rust.preempt.marker");
+    unsigned SafePointMDKind = Ctx.getMDKindID("rust.preempt.safepoint");
+    unsigned PCSectionsMDKind = LLVMContext::MD_pcsections;
+    bool Changed = false;
+
+    auto stripSafePoint = [&](Instruction &I) {
+      if (I.getMetadata(PCSectionsMDKind)) {
+        I.setMetadata(PCSectionsMDKind, nullptr);
+        Changed = true;
+      }
+      if (I.getMetadata(SafePointMDKind)) {
+        I.setMetadata(SafePointMDKind, nullptr);
+        Changed = true;
+      }
+    };
+
+    auto stripFunctionSafePoints = [&]() {
+      if (F.getMetadata(PCSectionsMDKind)) {
+        F.setMetadata(PCSectionsMDKind, nullptr);
+        Changed = true;
+      }
+      if (F.getMetadata(SafePointMDKind)) {
+        F.setMetadata(SafePointMDKind, nullptr);
+        Changed = true;
+      }
+      if (StripMarkers && F.getMetadata(MarkerMDKind)) {
+        F.setMetadata(MarkerMDKind, nullptr);
+        Changed = true;
+      }
+      for (BasicBlock &BB : F) {
+        for (Instruction &I : BB) {
+          stripSafePoint(I);
+          if (StripMarkers && I.getMetadata(MarkerMDKind)) {
+            I.setMetadata(MarkerMDKind, nullptr);
+            Changed = true;
+          }
+        }
+      }
+    };
+
+    if (!F.hasFnAttribute("rust-preempt-safe")) {
+      if (SafeSection && F.getSection() == SafeSection) {
+        F.setSection("");
+        Changed = true;
+      }
+      stripFunctionSafePoints();
+      return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+
+    bool IsSafe = SafeSection &&
+                  (!F.hasSection() || F.getSection() == SafeSection) &&
+                  isPreemptSafeInstructions(F, MarkerMDKind);
+
+    if (!IsSafe) {
+      F.removeFnAttr("rust-preempt-safe");
+      Changed = true;
+      if (SafeSection && F.getSection() == SafeSection) {
+        F.setSection("");
+        Changed = true;
+      }
+      stripFunctionSafePoints();
+      return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+
+    if (StripMarkers) {
+      if (F.getMetadata(PCSectionsMDKind)) {
+        F.setMetadata(PCSectionsMDKind, nullptr);
+        Changed = true;
+      }
+      if (F.getMetadata(SafePointMDKind)) {
+        F.setMetadata(SafePointMDKind, nullptr);
+        Changed = true;
+      }
+      if (F.getMetadata(MarkerMDKind)) {
+        F.setMetadata(MarkerMDKind, nullptr);
+        Changed = true;
+      }
+      for (BasicBlock &BB : F) {
+        for (Instruction &I : BB) {
+          if (I.getMetadata(PCSectionsMDKind)) {
+            I.setMetadata(PCSectionsMDKind, nullptr);
+            Changed = true;
+          }
+          if (I.getMetadata(MarkerMDKind)) {
+            I.setMetadata(MarkerMDKind, nullptr);
+            Changed = true;
+          }
+        }
+      }
+      if (F.getSection() != SafeSection) {
+        F.setSection(SafeSection);
+        Changed = true;
+      }
+
+      if (KeepPCSections) {
+        Metadata *Ops[] = {MDString::get(Ctx, ".preempt_safepoints")};
+        MDNode *PCSections = MDNode::get(Ctx, Ops);
+        for (BasicBlock &BB : F) {
+          for (Instruction &I : BB) {
+            if (isa<CallBase>(&I) || isa<PHINode>(&I) ||
+                isa<AllocaInst>(&I) || isa<UnreachableInst>(&I))
+              continue;
+            if (I.getMetadata(PCSectionsMDKind) != PCSections) {
+              I.setMetadata(PCSectionsMDKind, PCSections);
+              Changed = true;
+            }
+          }
+        }
+      }
+    }
+
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
+} // namespace
 
 extern "C" void LLVMRustTimeTraceProfilerInitialize() {
   timeTraceProfilerInitialize(
@@ -760,7 +995,7 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     LLVMRustSelfProfileAfterPassCallback AfterPassCallback,
     const char *PostEnzymePasses, size_t PostEnzymePassesLen,
     const char *ExtraPasses, size_t ExtraPassesLen, const char *LLVMPlugins,
-    size_t LLVMPluginsLen) {
+    size_t LLVMPluginsLen, bool EmitsAsyncSafepoints) {
   Module *TheModule = unwrap(ModuleRef);
   TargetMachine *TM = unwrap(TMRef);
   OptimizationLevel OptLevel = fromRust(OptLevelRust);
@@ -838,6 +1073,13 @@ extern "C" LLVMRustResult LLVMRustOptimize(
   FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
 
   Triple TargetTriple(TheModule->getTargetTriple());
+  const char *SafeSection = nullptr;
+  if (TargetTriple.isOSBinFormatMachO())
+    SafeSection = "__TEXT,__preempt_safe,regular,pure_instructions";
+  else if (TargetTriple.isOSBinFormatELF())
+    SafeSection = ".text.preempt_safe";
+  else if (TargetTriple.isOSBinFormatCOFF())
+    SafeSection = ".psafe";
   std::unique_ptr<TargetLibraryInfoImpl> TLII(
       new TargetLibraryInfoImpl(TargetTriple));
   if (DisableSimplifyLibCalls)
@@ -1015,6 +1257,12 @@ extern "C" LLVMRustResult LLVMRustOptimize(
   };
 
   ModulePassManager MPM;
+  auto AddPreemptSanitizer = [&](bool StripMarkers) {
+    MPM.addPass(createModuleToFunctionPassAdaptor(
+        PreemptSafePointSanitizePass(StripMarkers,
+                                     TargetTriple.isOSBinFormatELF(),
+                                     SafeSection)));
+  };
   bool NeedThinLTOBufferPasses = ThinLTOBufferRef != nullptr;
   auto ThinLTOBuffer = std::make_unique<LLVMRustBuffer>();
   auto ThinLTOSummaryBuffer = std::make_unique<LLVMRustBuffer>();
@@ -1022,6 +1270,7 @@ extern "C" LLVMRustResult LLVMRustOptimize(
   raw_string_ostream ThinLinkDataOS(ThinLTOSummaryBuffer->data);
   bool IsLTO = OptStage == LLVMRustOptStage::ThinLTO ||
                OptStage == LLVMRustOptStage::FatLTO;
+  bool SanitizedBeforeBitcode = false;
   if (PostEnzymePassesLen) {
     if (auto Err = PB.parsePassPipeline(
             MPM, StringRef(PostEnzymePasses, PostEnzymePassesLen))) {
@@ -1049,6 +1298,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
             // bitcode for embedding is obtained after performing
             // `ThinLTOPreLinkDefaultPipeline`.
             MPM.addPass(PB.buildThinLTOPreLinkDefaultPipeline(OptLevel));
+            if (EmitsAsyncSafepoints)
+              AddPreemptSanitizer(false);
             MPM.addPass(ThinLTOBitcodeWriterPass(
                 ThinLTODataOS,
                 ThinLTOSummaryBufferRef ? &ThinLinkDataOS : nullptr));
@@ -1099,6 +1350,10 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     }
     // For `-Copt-level=0`, and the pre-link fat/thin LTO stages.
     if (ThinLTOBufferRef && *ThinLTOBufferRef == nullptr) {
+      if (EmitsAsyncSafepoints) {
+        AddPreemptSanitizer(false);
+        SanitizedBeforeBitcode = true;
+      }
       // thin lto summaries prevent fat lto, so emit a full summary instead if
       // fat lto is requested. See PR #136840 for background information.
       if (OptStage != LLVMRustOptStage::PreLinkFatLTO) {
@@ -1145,6 +1400,14 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     }
   }
 
+  if (EmitsAsyncSafepoints) {
+    bool IsFinalStage = OptStage != LLVMRustOptStage::PreLinkThinLTO &&
+                        OptStage != LLVMRustOptStage::PreLinkFatLTO;
+    if (IsFinalStage || !SanitizedBeforeBitcode) {
+      AddPreemptSanitizer(IsFinalStage);
+    }
+  }
+
   if (PrintPasses) {
     // Print all passes from the PM:
     std::string Pipeline;
@@ -1160,6 +1423,52 @@ extern "C" LLVMRustResult LLVMRustOptimize(
   // Upgrade all calls to old intrinsics first.
   for (Module::iterator I = TheModule->begin(), E = TheModule->end(); I != E;)
     UpgradeCallsToIntrinsic(&*I++); // must be post-increment, as we remove
+
+  if (EmitsAsyncSafepoints) {
+    unsigned MarkerMDKind =
+        TheModule->getContext().getMDKindID("rust.preempt.marker");
+    DenseMap<const Function *, bool> LoopOrNonIntrinsicCall;
+    for (Function &F : *TheModule) {
+      if (F.isDeclaration() || !F.hasFnAttribute("rust-preempt-safe"))
+        continue;
+      if (!isPreemptSafeInstructions(F, MarkerMDKind))
+        F.removeFnAttr("rust-preempt-safe");
+    }
+    for (Function &F : *TheModule) {
+      if (F.isDeclaration())
+        continue;
+      bool CallerSafe = F.hasFnAttribute("rust-preempt-safe");
+      for (BasicBlock &BB : F) {
+        for (Instruction &I : BB) {
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            if (!CB->isInlineAsm()) {
+              Function *Callee = CB->getCalledFunction();
+              if (CallerSafe) {
+                if (!Callee ||
+                    (!Callee->isIntrinsic() &&
+                     !Callee->hasFnAttribute("rust-preempt-safe"))) {
+                  CB->removeFnAttr(Attribute::AlwaysInline);
+                  CB->setIsNoInline();
+                }
+              } else if (Callee && !Callee->isDeclaration() &&
+                         Callee->hasFnAttribute("rust-preempt-safe")) {
+                auto It = LoopOrNonIntrinsicCall.find(Callee);
+                if (It == LoopOrNonIntrinsicCall.end()) {
+                  It = LoopOrNonIntrinsicCall
+                           .insert({Callee, hasLoopOrNonIntrinsicCall(*Callee)})
+                           .first;
+                }
+                if (It->second) {
+                  CB->removeFnAttr(Attribute::AlwaysInline);
+                  CB->setIsNoInline();
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   MPM.run(*TheModule, MAM);
   return LLVMRustResult::Success;

@@ -33,6 +33,20 @@ fn is_unsafe_unpin_raw<'tcx>(
     is_trait_raw(tcx, query, LangItem::UnsafeUnpin)
 }
 
+fn is_preempt_guard_free_raw<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    query: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>,
+) -> bool {
+    is_optional_trait_raw(tcx, query, LangItem::PreemptGuardFree)
+}
+
+fn is_preempt_value_raw<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    query: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>,
+) -> bool {
+    is_optional_trait_raw(tcx, query, LangItem::PreemptValue)
+}
+
 fn is_unpin_raw<'tcx>(tcx: TyCtxt<'tcx>, query: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
     is_trait_raw(tcx, query, LangItem::Unpin)
 }
@@ -55,6 +69,19 @@ fn is_trait_raw<'tcx>(
     traits::type_known_to_meet_bound_modulo_regions(&infcx, param_env, query.value, trait_def_id)
 }
 
+fn is_optional_trait_raw<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    query: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>,
+    item: LangItem,
+) -> bool {
+    let Some(trait_def_id) = tcx.lang_items().get(item) else {
+        return false;
+    };
+    let (infcx, param_env) =
+        tcx.infer_ctxt().ignoring_regions().build_with_typing_env(query.typing_env);
+    traits::type_known_to_meet_bound_modulo_regions(&infcx, param_env, query.value, trait_def_id)
+}
+
 pub(crate) fn provide(providers: &mut Providers) {
     *providers = Providers {
         is_copy_raw,
@@ -62,6 +89,8 @@ pub(crate) fn provide(providers: &mut Providers) {
         is_sized_raw,
         is_freeze_raw,
         is_unsafe_unpin_raw,
+        is_preempt_guard_free_raw,
+        is_preempt_value_raw,
         is_unpin_raw,
         is_async_drop_raw,
         ..*providers

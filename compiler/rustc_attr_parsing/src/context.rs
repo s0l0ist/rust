@@ -55,6 +55,7 @@ use crate::attributes::no_link::*;
 use crate::attributes::non_exhaustive::*;
 use crate::attributes::path::PathParser as PathAttributeParser;
 use crate::attributes::pin_v2::*;
+use crate::attributes::preempt_attrs::*;
 use crate::attributes::proc_macro_attrs::*;
 use crate::attributes::prototype::*;
 use crate::attributes::repr::*;
@@ -239,6 +240,7 @@ attribute_parsers!(
         Single<PatchableFunctionEntryParser>,
         Single<PathAttributeParser>,
         Single<PatternComplexityLimitParser>,
+        Single<PreemptUninstrumentedParser>,
         Single<ProcMacroDeriveParser>,
         Single<RecursionLimitParser>,
         Single<ReexportTestHarnessMainParser>,
@@ -262,6 +264,7 @@ attribute_parsers!(
         Single<RustcMustImplementOneOfParser>,
         Single<RustcObjcClassParser>,
         Single<RustcObjcSelectorParser>,
+        Single<RustcPreemptRootParser>,
         Single<RustcScalableVectorParser>,
         Single<RustcShowSpans>,
         Single<RustcSimdMonomorphizeLaneLimitParser>,
@@ -360,6 +363,8 @@ attribute_parsers!(
         Single<WithoutArgs<RustcOffloadKernelParser>>,
         Single<WithoutArgs<RustcParenSugarParser>>,
         Single<WithoutArgs<RustcPassIndirectlyInNonRusticAbisParser>>,
+        Single<WithoutArgs<RustcPreemptBoundaryParser>>,
+        Single<WithoutArgs<RustcPreemptRuntimeParser>>,
         Single<WithoutArgs<RustcPreserveUbChecksParser>>,
         Single<WithoutArgs<RustcProcMacroDeclsParser>>,
         Single<WithoutArgs<RustcPubTransparentParser>>,

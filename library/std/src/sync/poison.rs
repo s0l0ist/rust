@@ -191,6 +191,7 @@ pub(crate) struct Guard {
 /// [`Mutex`]: crate::sync::Mutex
 /// [`RwLock`]: crate::sync::RwLock
 #[stable(feature = "rust1", since = "1.0.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "PoisonError")]
 pub struct PoisonError<T> {
     data: T,
     #[cfg(not(panic = "unwind"))]
@@ -207,6 +208,7 @@ pub struct PoisonError<T> {
 /// [`Mutex`]: crate::sync::Mutex
 /// [`RwLock`]: crate::sync::RwLock
 #[stable(feature = "rust1", since = "1.0.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "TryLockError")]
 pub enum TryLockError<T> {
     /// The lock could not be acquired because another thread failed while holding
     /// the lock.
@@ -375,7 +377,6 @@ impl<T> Error for TryLockError<T> {
         }
     }
 }
-
 pub(crate) fn map_result<T, U, F>(result: LockResult<T>, f: F) -> LockResult<U>
 where
     F: FnOnce(T) -> U,
@@ -383,6 +384,6 @@ where
     match result {
         Ok(t) => Ok(f(t)),
         #[cfg(panic = "unwind")]
-        Err(PoisonError { data }) => Err(PoisonError::new(f(data))),
+        Err(PoisonError { data }) => Err(PoisonError { data: f(data) }),
     }
 }

@@ -654,6 +654,7 @@ impl<T> [T] {
     /// }
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
+    #[rustc_diagnostic_item = "preempt_priv_preserving"]
     #[lint::no_implicit_autorefs]
     #[inline]
     #[must_use]

@@ -1,0 +1,20 @@
+pub(crate) mod analysis;
+pub(crate) mod compose;
+pub(crate) mod diagnostics;
+pub(crate) mod domains;
+pub(crate) mod lower;
+pub(crate) mod solver;
+pub(crate) mod sync_locks;
+pub(crate) mod verify;
+
+use rustc_middle::query::Providers;
+
+pub(crate) fn provide(providers: &mut Providers) {
+    providers.preempt_export_summary = solver::compute_preempt_export_summary;
+    providers.preempt_mono_summary = solver::compute_preempt_mono_summary;
+    providers.preempt_direct_callees = solver::compute_preempt_direct_callees;
+    providers.preempt_ty_is_send = domains::compute_preempt_ty_is_send;
+    providers.preempt_def_attrs = rustc_middle::middle::preempt::compute_preempt_def_attrs;
+    providers.preempt_codegen_summaries = solver::compute_preempt_codegen_summaries;
+    providers.preempt_instrumented_mir = lower::preempt_instrumented_mir;
+}

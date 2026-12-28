@@ -234,6 +234,7 @@ pub(crate) struct Config {
     pub rust_std_features: BTreeSet<String>,
     pub rust_break_on_ice: bool,
     pub rust_parallel_frontend_threads: Option<u32>,
+    pub rust_preempt_mode: Option<String>,
     pub rust_rustflags: Vec<String>,
 
     // Note: modify the ReproducibleArtifacts step when adding new PGO configs here!
@@ -624,6 +625,7 @@ impl Config {
             profile_use: rust_profile_use,
             download_rustc: rust_download_rustc,
             lto: rust_lto,
+            preempt_mode: rust_preempt_mode,
             validate_mir_opts: rust_validate_mir_opts,
             frame_pointers: rust_frame_pointers,
             stack_protector: rust_stack_protector,
@@ -1592,6 +1594,15 @@ NOTE: Please add `--stage 2` to your command line, or if you're sure you want to
                 .unwrap_or(rust_debug == Some(true)),
             rust_parallel_frontend_threads: rust_parallel_frontend_threads.map(threads_from_config),
             rust_pgo: pgo_rustc,
+            rust_preempt_mode: rust_preempt_mode.map(|mode| {
+                if !matches!(mode.as_str(), "off" | "sync" | "async" | "hybrid") {
+                    panic!(
+                        "invalid value for `rust.preempt-mode`: {mode:?}; \
+                         expected one of: off, sync, async, hybrid"
+                    );
+                }
+                mode
+            }),
             rust_randomize_layout: rust_randomize_layout.unwrap_or(false),
             rust_remap_debuginfo: rust_remap_debuginfo.unwrap_or(false),
             rust_rpath: rust_rpath.unwrap_or(true),

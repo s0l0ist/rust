@@ -2,6 +2,8 @@ use crate::cell::Cell;
 use crate::sync as public;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::once::OnceExclusiveState;
+#[cfg(preempt_compiler)]
+use crate::sys::preempt;
 use crate::sys::sync::futex::{Futex, Primitive, futex_wait, futex_wake_all};
 
 // On some platforms, the OS is very nice and handles the waiter queue for us.
@@ -64,7 +66,6 @@ impl<'a> Drop for CompletionGuard<'a> {
         }
     }
 }
-
 pub struct Once {
     state_and_queued: Futex,
 }
@@ -120,6 +121,8 @@ impl Once {
                     panic!("Once instance has previously been poisoned");
                 }
                 _ => {
+                    #[cfg(preempt_compiler)]
+                    let _defer = preempt::DeferGuard::new();
                     // Set the QUEUED bit if it has not already been set.
                     if !queued {
                         state_and_queued += QUEUED;
@@ -155,6 +158,8 @@ impl Once {
                     panic!("Once instance has previously been poisoned");
                 }
                 INCOMPLETE | POISONED => {
+                    #[cfg(preempt_compiler)]
+                    let defer = preempt::DeferGuard::new();
                     // Try to register the current thread as the one running.
                     let next = RUNNING + if queued { QUEUED } else { 0 };
                     if let Err(new) = self.state_and_queued.compare_exchange_weak(
@@ -163,12 +168,14 @@ impl Once {
                         Acquire,
                         Acquire,
                     ) {
+                        #[cfg(preempt_compiler)]
+                        drop(defer);
                         state_and_queued = new;
                         continue;
                     }
 
                     // `waiter_queue` will manage other waiting threads, and
-                    // wake them up on drop.
+                    // wake them up on drop before `defer` exits deferral.
                     let mut waiter_queue = CompletionGuard {
                         state_and_queued: &self.state_and_queued,
                         set_state_on_drop_to: POISONED,
@@ -187,6 +194,8 @@ impl Once {
                 _ => {
                     // All other values must be RUNNING.
                     assert!(state == RUNNING);
+                    #[cfg(preempt_compiler)]
+                    let _defer = preempt::DeferGuard::new();
 
                     // Set the QUEUED bit if it is not already set.
                     if !queued {

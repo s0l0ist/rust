@@ -427,6 +427,7 @@ impl<T: 'static> LocalKey<T> {
     /// );
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
+    #[rustc_preempt_root(tls)]
     pub fn with<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -461,7 +462,9 @@ impl<T: 'static> LocalKey<T> {
     /// );
     /// ```
     #[stable(feature = "thread_local_try_with", since = "1.26.0")]
+    #[cfg_attr(not(test), rustc_diagnostic_item = "preempt_tls_root")]
     #[inline]
+    #[rustc_preempt_root(tls)]
     pub fn try_with<F, R>(&'static self, f: F) -> Result<R, AccessError>
     where
         F: FnOnce(&T) -> R,
@@ -482,6 +485,7 @@ impl<T: 'static> LocalKey<T> {
     /// This function will panic if the key currently has its destructor
     /// running, and it **may** panic if the destructor has previously been run
     /// for this thread.
+    #[rustc_preempt_root(tls)]
     fn initialize_with<F, R>(&'static self, init: T, f: F) -> R
     where
         F: FnOnce(Option<T>, &T) -> R,
@@ -527,6 +531,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.get(), 123);
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn set(&'static self, value: T) {
         self.initialize_with(Cell::new(value), |value, cell| {
             if let Some(value) = value {
@@ -560,6 +565,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.get(), 1);
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn get(&'static self) -> T
     where
         T: Copy,
@@ -590,6 +596,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.take(), None);
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn take(&'static self) -> T
     where
         T: Default,
@@ -621,6 +628,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
     #[rustc_confusables("swap")]
+    #[rustc_preempt_root(tls)]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|cell| cell.replace(value))
     }
@@ -648,6 +656,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.get(), 6);
     /// ```
     #[stable(feature = "local_key_cell_update", since = "1.99.0")]
+    #[rustc_preempt_root(tls)]
     pub fn update(&'static self, f: impl FnOnce(T) -> T)
     where
         T: Copy,
@@ -681,6 +690,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert!(v.is_empty()));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn with_borrow<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -714,6 +724,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert_eq!(*v, vec![1]));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn with_borrow_mut<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&mut T) -> R,
@@ -750,6 +761,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert_eq!(*v, vec![1, 2, 3]));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn set(&'static self, value: T) {
         self.initialize_with(RefCell::new(value), |value, cell| {
             if let Some(value) = value {
@@ -791,6 +803,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert!(v.is_empty()));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
+    #[rustc_preempt_root(tls)]
     pub fn take(&'static self) -> T
     where
         T: Default,
@@ -823,6 +836,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
     #[rustc_confusables("swap")]
+    #[rustc_preempt_root(tls)]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|cell| cell.replace(value))
     }

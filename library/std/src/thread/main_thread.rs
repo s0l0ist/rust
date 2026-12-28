@@ -26,6 +26,8 @@ cfg_select! {
         /// # Safety
         /// May only be called once.
         pub(crate) unsafe fn set(id: ThreadId) {
+            #[cfg(preempt_compiler)]
+            let _defer = crate::sys::preempt::DeferGuard::new();
             MAIN.store(id.as_u64().get(), Relaxed)
         }
     }
@@ -45,6 +47,8 @@ cfg_select! {
         /// # Safety
         /// May only be called once.
         pub(crate) unsafe fn set(id: ThreadId) {
+            #[cfg(preempt_compiler)]
+            let _defer = crate::sys::preempt::DeferGuard::new();
             unsafe { MAIN = MaybeUninit::new(id) };
             INIT.store(true, Release);
         }

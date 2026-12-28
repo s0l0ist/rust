@@ -724,7 +724,6 @@ impl<'mutex, T: ?Sized> MutexGuard<'mutex, T> {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: ?Sized> Deref for MutexGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         unsafe { &*self.lock.data.get() }
     }
@@ -841,7 +840,6 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 impl<T: ?Sized> Deref for MappedMutexGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         unsafe { self.data.as_ref() }
     }
@@ -944,3 +942,14 @@ impl<'a, T: ?Sized> MappedMutexGuard<'a, T> {
         }
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: ?Sized + crate::marker::PreemptValue> crate::marker::PreemptValue for Mutex<T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for MutexGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for MutexGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for MappedMutexGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for MappedMutexGuard<'_, T> {}

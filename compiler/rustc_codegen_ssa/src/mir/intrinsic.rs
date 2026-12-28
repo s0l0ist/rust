@@ -1,15 +1,15 @@
 use rustc_abi::{Align, BackendRepr, CVariadicStatus, FieldIdx, Float, Primitive, WrappingRange};
-use rustc_middle::mir::SourceInfo;
+use rustc_middle::mir::{BasicBlock, SourceInfo};
 use rustc_middle::ty::{self, Intrinsic, Ty, TyCtxt};
 use rustc_session::config::OptLevel;
 use rustc_session::diagnostics::feature_err;
-use rustc_span::{ErrorGuaranteed, bug, span_bug, sym};
+use rustc_span::{ErrorGuaranteed, Symbol, bug, span_bug, sym};
 use rustc_target::spec::Arch;
 
 use super::operand::{OperandRef, OperandValue};
 use super::place::PlaceValue;
 use super::{FunctionCx, IntrinsicResult};
-use crate::common::{AtomicRmwBinOp, SynchronizationScope};
+use crate::common::{AtomicRmwBinOp, PreemptMarkerKind, SynchronizationScope};
 use crate::diagnostics::InvalidMonomorphization;
 use crate::mir::operand::OperandRefBuilder;
 use crate::traits::*;
@@ -53,6 +53,47 @@ fn memset_intrinsic<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 }
 
 impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
+    fn funclet_for_bb(&mut self, bb: BasicBlock) -> Option<&Bx::Funclet> {
+        let cleanup_kinds = self.cleanup_kinds.as_ref()?;
+        let funclet_bb = cleanup_kinds[bb].funclet_bb(bb)?;
+        if self.funclets[funclet_bb].is_none() {
+            self.landing_pad_for(funclet_bb);
+        }
+        Some(
+            self.funclets[funclet_bb]
+                .as_ref()
+                .expect("landing_pad_for didn't also create funclets entry"),
+        )
+    }
+
+    fn call_preempt_helper(
+        &mut self,
+        bx: &mut Bx,
+        diag_item: Symbol,
+        llargs: &[Bx::Value],
+        bb: BasicBlock,
+    ) {
+        let tcx = bx.tcx();
+        let Some(def_id) = tcx.get_diagnostic_item(diag_item) else {
+            return;
+        };
+        let instance = ty::Instance::mono(tcx, def_id);
+        let fn_abi = bx.fn_abi_of_instance(instance, ty::List::empty());
+        let fn_ty = bx.fn_decl_backend_type(fn_abi);
+        let llfn = bx.get_fn_addr(instance, tcx.sess.pointer_authentication_functions());
+        let funclet = self.funclet_for_bb(bb);
+        bx.call(
+            fn_ty,
+            None,
+            Some(fn_abi),
+            llfn,
+            ReturnSlot::Direct,
+            llargs,
+            funclet,
+            Some(instance),
+        );
+    }
+
     /// In the `Fallback` case, returns the instance that should be called instead.
     pub fn codegen_intrinsic_call(
         &mut self,
@@ -62,6 +103,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         result_layout: ty::layout::TyAndLayout<'tcx>,
         result_place: Option<PlaceValue<Bx::Value>>,
         source_info: SourceInfo,
+        bb: BasicBlock,
     ) -> IntrinsicResult<'tcx, Bx::Value> {
         // When `-Zforce-intrinsic-fallback` is enabled, always use the fallback body if it exists,
         if bx.tcx().sess.opts.unstable_opts.force_intrinsic_fallback
@@ -156,7 +198,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 | sym::atomic_singlethreadfence
                 | sym::caller_location
                 | sym::offload_get_num_devices
-                | sym::return_address => {}
+                | sym::return_address
+                | sym::preempt_defer_exit
+                | sym::preempt_defer_poison
+                | sym::preempt_safepoint_poll
+                | sym::preempt_region_safe => {}
                 _ => {
                     span_bug!(
                         span,
@@ -408,6 +454,24 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     layout.size,
                 ))
             }
+            sym::atomic_load_singlethread => {
+                let ty = fn_args.type_at(0);
+                if !(int_type_width_signed(ty, bx.tcx()).is_some() || ty.is_raw_ptr()) {
+                    let err = invalid_monomorphization_int_or_ptr_type(ty);
+                    return IntrinsicResult::Err(err);
+                }
+                let ordering = fn_args.const_at(1).to_value();
+                let layout = bx.layout_of(ty);
+                let source = args[0].immediate();
+                OperandValue::Immediate(bx.atomic_load_with_scope(
+                    bx.backend_type(layout),
+                    source,
+                    parse_atomic_ordering(ordering),
+                    false,
+                    layout.size,
+                    SynchronizationScope::SingleThread,
+                ))
+            }
             sym::atomic_store => {
                 let ty = fn_args.type_at(0);
                 if !(int_type_width_signed(ty, bx.tcx()).is_some() || ty.is_raw_ptr()) {
@@ -425,6 +489,26 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     parse_atomic_ordering(ordering),
                     volatile.to_leaf().try_to_bool().unwrap(),
                     size,
+                );
+                OperandValue::ZeroSized
+            }
+            sym::atomic_store_singlethread => {
+                let ty = fn_args.type_at(0);
+                if !(int_type_width_signed(ty, bx.tcx()).is_some() || ty.is_raw_ptr()) {
+                    let err = invalid_monomorphization_int_or_ptr_type(ty);
+                    return IntrinsicResult::Err(err);
+                }
+                let ordering = fn_args.const_at(1).to_value();
+                let size = bx.layout_of(ty).size;
+                let val = args[1].immediate();
+                let ptr = args[0].immediate();
+                bx.atomic_store_with_scope(
+                    val,
+                    ptr,
+                    parse_atomic_ordering(ordering),
+                    false,
+                    size,
+                    SynchronizationScope::SingleThread,
                 );
                 OperandValue::ZeroSized
             }
@@ -575,6 +659,72 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     parse_atomic_ordering(ordering),
                     SynchronizationScope::SingleThread,
                 );
+                OperandValue::ZeroSized
+            }
+
+            sym::preempt_defer_enter => {
+                if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
+                    && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+                {
+                    let mut cause = args[0].immediate();
+                    if bx.tcx().sess.opts.unstable_opts.preempt_emit_causes {
+                        cause = bx.register_preempt_cause_site(span, self.instance, cause);
+                    }
+                    self.call_preempt_helper(bx, sym::preempt_compiler_enter, &[cause], bb);
+                    {
+                        let funclet = self.funclet_for_bb(bb);
+                        bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Enter), funclet);
+                    }
+                }
+                OperandValue::ZeroSized
+            }
+
+            sym::preempt_defer_exit => {
+                if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
+                    && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+                {
+                    {
+                        let funclet = self.funclet_for_bb(bb);
+                        bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Exit), funclet);
+                    }
+                    self.call_preempt_helper(bx, sym::preempt_compiler_exit, &[], bb);
+                }
+                OperandValue::ZeroSized
+            }
+
+            sym::preempt_defer_poison => {
+                if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
+                    && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+                {
+                    self.call_preempt_helper(bx, sym::preempt_compiler_poison, &[], bb);
+                    {
+                        let funclet = self.funclet_for_bb(bb);
+                        bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Poison), funclet);
+                    }
+                }
+                OperandValue::ZeroSized
+            }
+
+            sym::preempt_safepoint_poll => {
+                if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
+                    && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+                {
+                    bx.atomic_fence(
+                        rustc_middle::ty::AtomicOrdering::SeqCst,
+                        SynchronizationScope::SingleThread,
+                    );
+                    self.call_preempt_helper(bx, sym::preempt_compiler_poll_point, &[], bb);
+                    bx.atomic_fence(
+                        rustc_middle::ty::AtomicOrdering::SeqCst,
+                        SynchronizationScope::SingleThread,
+                    );
+                }
+                OperandValue::ZeroSized
+            }
+
+            sym::preempt_region_safe => {
+                // Handled at MIR basic-block granularity in `FunctionCx::codegen_mir` and
+                // `FunctionCx::codegen_block` so no inline-asm barrier inhibits hot-loop opts.
                 OperandValue::ZeroSized
             }
 

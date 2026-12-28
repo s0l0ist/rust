@@ -75,6 +75,7 @@ define_config! {
         // ignored; this is set from an env var set by bootstrap.py
         download_rustc: Option<StringOrBool> = "download-rustc",
         lto: Option<String> = "lto",
+        preempt_mode: Option<String> = "preempt-mode",
         validate_mir_opts: Option<u32> = "validate-mir-opts",
         std_features: Option<BTreeSet<String>> = "std-features",
         break_on_ice: Option<bool> = "break-on-ice",
@@ -353,6 +354,7 @@ pub fn check_incompatible_options_for_ci_rustc(
         channel,
         default_linker,
         std_features,
+        preempt_mode,
 
         // Rest of the options can simply be ignored.
         incremental: _,
@@ -424,6 +426,7 @@ pub fn check_incompatible_options_for_ci_rustc(
     err!(current_rust_config.default_linker, default_linker, "rust");
     err!(current_rust_config.stack_protector, stack_protector, "rust");
     err!(current_rust_config.std_features, std_features, "rust");
+    err!(current_rust_config.preempt_mode, preempt_mode, "rust");
 
     warn!(current_rust_config.channel, channel, "rust");
 

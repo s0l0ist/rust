@@ -26,10 +26,10 @@ use std::iter;
 use rustc_abi::Align;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_lint_defs::builtin::EXPLICIT_BUILTIN_CFGS_IN_FLAGS;
-use rustc_span::{Symbol, sym};
+use rustc_span::{Symbol, kw, sym};
 use rustc_target::spec::{PanicStrategy, RelocModel, SanitizerSet, Target};
 
-use crate::config::{CrateType, FmtDebug};
+use crate::config::{CrateType, FmtDebug, PreemptMode};
 use crate::{Session, diagnostics};
 
 /// The parsed `--cfg` options that define the compilation environment of the
@@ -163,6 +163,9 @@ pub(crate) fn disallow_cfgs(sess: &Session, user_cfgs: &Cfg) {
             | (sym::target_c_float, None | Some(_))
             | (sym::target_c_double, None | Some(_)) => disallow(cfg, "--target"),
             (sym::fmt_debug, None | Some(_)) => disallow(cfg, "-Z fmt-debug"),
+            (sym::preempt_compiler, None | Some(_)) | (sym::preempt_mode, None | Some(_)) => {
+                disallow(cfg, "-Z preempt-mode")
+            }
             _ => {}
         }
     }
@@ -225,6 +228,22 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
     ins_sym!(sym::panic, sess.panic_strategy().desc_symbol());
     if sess.panic_strategy() == PanicStrategy::ImmediateAbort {
         ins_sym!(sym::panic, PanicStrategy::Abort.desc_symbol());
+    }
+
+    match sess.opts.unstable_opts.preempt_mode {
+        PreemptMode::Off => {}
+        mode => {
+            ins_none!(sym::preempt_compiler);
+            ins_sym!(
+                sym::preempt_mode,
+                match mode {
+                    PreemptMode::Off => unreachable!(),
+                    PreemptMode::Sync => sym::sync,
+                    PreemptMode::Async => kw::Async,
+                    PreemptMode::Hybrid => sym::hybrid,
+                }
+            );
+        }
     }
 
     // JUSTIFICATION: before wrapper fn is available
@@ -420,6 +439,9 @@ impl CheckCfg {
 
         ins!(sym::panic, empty_values)
             .extend(PanicStrategy::ALL.iter().map(PanicStrategy::desc_symbol));
+
+        ins!(sym::preempt_compiler, no_values);
+        ins!(sym::preempt_mode, empty_values).extend([sym::sync, kw::Async, sym::hybrid]);
 
         ins!(sym::proc_macro, no_values);
 

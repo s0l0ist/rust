@@ -6,7 +6,6 @@ use crate::sys::pal::time::TIMESPEC_MAX;
 #[cfg(any(target_os = "nto", target_os = "qnx"))]
 use crate::sys::pal::time::TIMESPEC_MAX_CAPPED;
 use crate::time::Duration;
-
 pub struct Condvar {
     inner: COpaque<libc::pthread_cond_t>,
 }

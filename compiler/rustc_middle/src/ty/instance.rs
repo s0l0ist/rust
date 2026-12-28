@@ -55,6 +55,9 @@ pub enum ReifyReason {
     /// `#[track_caller]` mismatch occurs between the implementation of a method and the method.
     /// This includes the case of `::call`-like methods in closure-likes' vtables.
     Vtable,
+    /// This `ReifyShim` wraps an indirect call target (`fn()` pointer or vtable method) in
+    /// balanced preemption deferral (and optional context poison) on the callee side.
+    PreemptIndirect { poison: bool, track_caller: bool },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -332,6 +335,10 @@ impl<'tcx> InstanceKind<'tcx> {
                 closure: _,
                 track_caller,
             }) => track_caller,
+            InstanceKind::Shim(ShimKind::Reify(
+                _,
+                Some(ReifyReason::PreemptIndirect { track_caller, .. }),
+            )) => track_caller,
             _ => false,
         }
     }

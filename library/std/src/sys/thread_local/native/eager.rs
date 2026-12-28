@@ -1,5 +1,7 @@
 use crate::cell::{Cell, UnsafeCell};
 use crate::ptr::{self, drop_in_place};
+#[cfg(preempt_compiler)]
+use crate::sys::preempt;
 use crate::sys::thread_local::{abort_on_dtor_unwind, destructors};
 
 #[derive(Clone, Copy)]
@@ -41,6 +43,8 @@ impl<T> Storage<T> {
 
     #[cold]
     unsafe fn get_or_init_slow(&self) -> *const T {
+        #[cfg(preempt_compiler)]
+        let _defer = preempt::DeferGuard::new();
         match self.state.get() {
             State::Unregistered => {}
             State::Alive => return self.val.get(),
@@ -70,6 +74,8 @@ impl<T> Storage<T> {
 unsafe extern "C" fn destroy<T>(ptr: *mut u8) {
     // Print a nice abort message if a panic occurs.
     abort_on_dtor_unwind(|| {
+        #[cfg(preempt_compiler)]
+        let _defer = preempt::DeferGuard::new();
         let storage = unsafe { &*(ptr as *const Storage<T>) };
         // Update the state before running the destructor as it may attempt to
         // access the variable.

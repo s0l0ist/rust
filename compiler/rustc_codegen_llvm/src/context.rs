@@ -10,7 +10,7 @@ use rustc_codegen_ssa::base::{wants_msvc_seh, wants_wasm_eh};
 use rustc_codegen_ssa::diagnostics as ssa_errors;
 use rustc_codegen_ssa::traits::*;
 use rustc_data_structures::base_n::{ALPHANUMERIC_ONLY, ToBaseN};
-use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::small_c_str::SmallCStr;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mono::CodegenUnit;
@@ -108,6 +108,9 @@ pub(crate) struct FullCx<'ll, 'tcx> {
     pub vtables: RefCell<FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), Value<'ll>>>,
     /// Cache of constant strings,
     pub const_str_cache: RefCell<FxHashMap<String, Value<'ll>>>,
+
+    pub preempt_cause_sites: Option<RefCell<FxHashSet<u32>>>,
+    pub preempt_cause_globals: Option<RefCell<Vec<Value<'ll>>>>,
 
     /// Cache of emitted const globals (value -> global)
     pub const_globals: RefCell<FxHashMap<Value<'ll>, Value<'ll>>>,
@@ -729,6 +732,18 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
                 intrinsic_instances: Default::default(),
                 vtables: Default::default(),
                 const_str_cache: Default::default(),
+                preempt_cause_sites: tcx
+                    .sess
+                    .opts
+                    .unstable_opts
+                    .preempt_emit_causes
+                    .then(Default::default),
+                preempt_cause_globals: tcx
+                    .sess
+                    .opts
+                    .unstable_opts
+                    .preempt_emit_causes
+                    .then(Default::default),
                 const_globals: Default::default(),
                 global_asm_symbols: Default::default(),
                 statics_to_rauw: RefCell::new(Vec::new()),

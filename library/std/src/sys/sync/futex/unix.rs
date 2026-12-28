@@ -29,6 +29,7 @@ cfg_select! {
 ///
 /// Returns false on timeout, and true in all other cases.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+#[rustc_preempt_root(sync_wait)]
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
     use crate::ptr::null;
     use crate::sync::atomic::Ordering::Relaxed;
@@ -150,6 +151,7 @@ pub fn futex_wake_all(futex: &Atomic<u32>) {
 }
 
 #[cfg(target_os = "openbsd")]
+#[rustc_preempt_root(sync_wait)]
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
     use crate::ptr::{null, null_mut};
     use crate::sys::pal::time::Timespec;
@@ -201,6 +203,7 @@ pub fn futex_wake_all(futex: &Atomic<u32>) {
 }
 
 #[cfg(target_os = "dragonfly")]
+#[rustc_preempt_root(sync_wait)]
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
     use crate::sync::atomic::Ordering::Relaxed;
     use crate::time::Instant;
@@ -265,6 +268,7 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "emscripten")]
+#[rustc_preempt_root(sync_wait)]
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
     unsafe {
         emscripten_futex_wait(
@@ -286,6 +290,7 @@ pub fn futex_wake_all(futex: &Atomic<u32>) {
 }
 
 #[cfg(target_os = "fuchsia")]
+#[rustc_preempt_root(sync_wait)]
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
     use crate::sys::pal::fuchsia::*;
 

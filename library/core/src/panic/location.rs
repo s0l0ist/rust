@@ -221,6 +221,7 @@ impl<'a> Location<'a> {
     #[must_use]
     #[stable(feature = "panic_hooks", since = "1.10.0")]
     #[rustc_const_stable(feature = "const_location_fields", since = "1.79.0")]
+    #[rustc_no_mir_inline]
     pub const fn file(&self) -> &'a str {
         // SAFETY: The filename is valid.
         unsafe { self.filename.as_ref() }
@@ -234,6 +235,7 @@ impl<'a> Location<'a> {
     #[inline]
     #[stable(feature = "file_with_nul", since = "1.92.0")]
     #[rustc_const_stable(feature = "file_with_nul", since = "1.92.0")]
+    #[rustc_no_mir_inline]
     pub const fn file_as_c_str(&self) -> &'a CStr {
         let filename = self.filename.as_ptr();
 

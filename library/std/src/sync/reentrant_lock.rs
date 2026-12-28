@@ -78,6 +78,7 @@ use crate::thread::{ThreadId, current_id};
 // we don't need to further synchronize the TID accesses, so they can be regular 64-bit
 // non-atomic accesses.
 #[unstable(feature = "reentrant_lock", issue = "121440")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "ReentrantLock")]
 pub struct ReentrantLock<#[rustc_assert_variance(covariant)] T: ?Sized> {
     mutex: sys::Mutex,
     owner: Tid,
@@ -396,7 +397,6 @@ impl<T> From<T> for ReentrantLock<T> {
 #[unstable(feature = "reentrant_lock", issue = "121440")]
 impl<T: ?Sized> Deref for ReentrantLockGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &T {
         &self.lock.data
     }
@@ -430,3 +430,8 @@ impl<T: ?Sized> Drop for ReentrantLockGuard<'_, T> {
         }
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for ReentrantLockGuard<'_, T> {}
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptValue for ReentrantLockGuard<'_, T> {}

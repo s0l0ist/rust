@@ -451,6 +451,9 @@ pub struct Vec<T, #[stable(feature = "allocator_api", since = "1.100.0")] A: All
     len: usize,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: core::marker::PreemptValue> core::marker::PreemptValue for Vec<T, Global> {}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Inherent methods
 ////////////////////////////////////////////////////////////////////////////////
@@ -1890,6 +1893,7 @@ impl<T, A: Allocator> Vec<T, A> {
     #[inline]
     #[lint::as_ptr]
     #[lint::never_returns_null_ptr]
+    #[rustc_no_mir_inline]
     pub const fn as_ptr(&self) -> *const T {
         // We shadow the slice method of the same name to avoid going through
         // `deref`, which creates an intermediate reference.
@@ -1975,6 +1979,7 @@ impl<T, A: Allocator> Vec<T, A> {
     #[lint::as_ptr]
     #[lint::never_returns_null_ptr]
     #[inline]
+    #[rustc_no_mir_inline]
     pub const fn as_mut_ptr(&mut self) -> *mut T {
         // We shadow the slice method of the same name to avoid going through
         // `deref_mut`, which creates an intermediate reference.
@@ -4179,6 +4184,7 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
     /// assert_eq!(v_iter.next(), None);
     /// ```
     #[inline]
+    #[rustc_no_mir_inline]
     fn into_iter(self) -> Self::IntoIter {
         let me = ManuallyDrop::new(self);
         // ignore-tidy-undocumented-unsafe

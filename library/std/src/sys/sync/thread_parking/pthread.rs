@@ -157,8 +157,12 @@ impl Parker {
         // parked thread wakes it doesn't get woken only to have to wait for us
         // to release `lock`.
         unsafe {
-            self.lock().lock();
-            self.lock().unlock();
+            {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                self.lock().lock();
+                self.lock().unlock();
+            }
             self.cvar().notify_one();
         }
     }

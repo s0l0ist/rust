@@ -10,7 +10,6 @@ use crate::pin::Pin;
 use crate::ptr::null_mut;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{Atomic, AtomicPtr};
-
 pub(crate) struct OnceBox<T> {
     ptr: Atomic<*mut T>,
 }

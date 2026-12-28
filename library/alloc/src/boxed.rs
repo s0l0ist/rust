@@ -309,6 +309,9 @@ pub struct Box<
     #[stable(feature = "allocator_api", since = "1.100.0")] A: Allocator = Global,
 >(BoxRaw<T>, A);
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: ?Sized + core::marker::PreemptValue> core::marker::PreemptValue for Box<T, Global> {}
+
 /// Monomorphic function for allocating an uninit `Box`.
 #[inline]
 // The is a separate function to avoid doing it in every generic version, but it
@@ -318,6 +321,7 @@ pub struct Box<
 #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
 #[cfg(not(no_global_oom_handling))]
 #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "box_new_uninit")]
 const fn box_new_uninit(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
         return layout.dangling_ptr().as_ptr();
@@ -1650,6 +1654,7 @@ impl<T: ?Sized> Box<T> {
         // SAFETY: `Box` is guaranteed to be non-null.
         unsafe { NonNull::new_unchecked(Self::into_raw(b)) }
     }
+
 }
 
 impl<T: ?Sized, A: Allocator> Box<T, A> {

@@ -99,6 +99,18 @@ pub(super) fn mangle<'tcx>(
             match reason {
                 Some(ReifyReason::FnPtr) => p.write_str("-fnptr").unwrap(),
                 Some(ReifyReason::Vtable) => p.write_str("-vtable").unwrap(),
+                Some(ReifyReason::PreemptIndirect { poison: false, track_caller: false }) => {
+                    p.write_str("-preempt").unwrap()
+                }
+                Some(ReifyReason::PreemptIndirect { poison: true, track_caller: false }) => {
+                    p.write_str("-preempt-poison").unwrap()
+                }
+                Some(ReifyReason::PreemptIndirect { poison: false, track_caller: true }) => {
+                    p.write_str("-preempt-tc").unwrap()
+                }
+                Some(ReifyReason::PreemptIndirect { poison: true, track_caller: true }) => {
+                    p.write_str("-preempt-poison-tc").unwrap()
+                }
                 None => (),
             }
             p.write_str("}}").unwrap();

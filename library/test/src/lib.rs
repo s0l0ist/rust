@@ -24,6 +24,7 @@
 #![feature(staged_api)]
 #![feature(process_exitcode_internals)]
 #![feature(panic_can_unwind)]
+#![feature(rustc_attrs)]
 #![cfg_attr(test, feature(test))]
 #![feature(thread_spawn_hook)]
 #![allow(internal_features)]
@@ -98,6 +99,7 @@ pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
     test_main_inner(args, tests, None)
 }
 
+#[rustc_preempt_boundary]
 fn test_main_inner(args: &[String], tests: TestList<'_>, options: Option<Options>) -> ExitCode {
     let mut opts = match cli::parse_opts(args) {
         Some(Ok(o)) => o,
@@ -290,6 +292,7 @@ impl FilteredTests {
     }
 }
 
+#[rustc_preempt_boundary]
 pub fn run_tests<F>(
     opts: &TestOpts,
     mut filtered_tests: Vec<TestDescAndFn>,
@@ -606,6 +609,7 @@ pub fn convert_benchmarks_to_tests(tests: Vec<TestDescAndFn>) -> Vec<TestDescAnd
         .collect()
 }
 
+#[rustc_preempt_boundary]
 pub fn run_test(
     opts: &TestOpts,
     force_ignore: bool,
@@ -674,7 +678,14 @@ pub fn run_test(
                 let cfg = thread::Builder::new().name(name.as_slice().to_owned());
                 let mut runtest = Arc::new(Mutex::new(Some(runtest)));
                 let runtest2 = runtest.clone();
-                match cfg.spawn(move || runtest2.lock().unwrap().take().unwrap()()) {
+                #[cfg(preempt_compiler)]
+                let spawn_result = cfg.spawn(move || {
+                    let runtest = runtest2.lock().unwrap().take().unwrap();
+                    runtest()
+                });
+                #[cfg(not(preempt_compiler))]
+                let spawn_result = cfg.spawn(move || runtest2.lock().unwrap().take().unwrap()());
+                match spawn_result {
                     Ok(handle) => Some(handle),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         // `ErrorKind::WouldBlock` means hitting the thread limit on some
@@ -699,6 +710,7 @@ pub fn run_test(
 
 /// Fixed frame used to clean the backtrace with `RUST_BACKTRACE=1`.
 #[inline(never)]
+#[rustc_preempt_boundary]
 fn __rust_begin_short_backtrace<T, F: FnOnce() -> T>(f: F) -> T {
     let result = f();
 
@@ -706,6 +718,7 @@ fn __rust_begin_short_backtrace<T, F: FnOnce() -> T>(f: F) -> T {
     black_box(result)
 }
 
+#[rustc_preempt_boundary]
 fn run_test_in_process(
     id: TestId,
     desc: TestDesc,

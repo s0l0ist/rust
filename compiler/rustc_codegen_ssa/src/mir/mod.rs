@@ -3,6 +3,9 @@ use std::iter;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::middle::preempt::{
+    BodyEffect, is_preempt_boundary_attr, is_preempt_runtime_attr,
+};
 use rustc_middle::mir;
 use rustc_middle::mir::{Body, Local, UnwindTerminateReason, traversal};
 use rustc_middle::ty::layout::{FnAbiOf, HasTyCtxt, HasTypingEnv, TyAndLayout};
@@ -218,6 +221,13 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     let fn_abi = cx.fn_abi_of_instance(instance, ty::List::empty());
     debug!("fn_abi: {:?}", fn_abi);
 
+    if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+        && !tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+        && let Some(instrumented) = tcx.preempt_instrumented_mir(instance)
+    {
+        mir = instrumented;
+    }
+
     let nop_landing_pads = tcx.find_noop_landing_pads_for_instance(mir, instance, cx.typing_env());
 
     if tcx.features().ergonomic_clones() {
@@ -231,6 +241,18 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 
     let start_llbb = Bx::append_block(cx, llfn, "start");
     let mut start_bx = Bx::build(cx, start_llbb);
+
+    if tcx.sess.opts.unstable_opts.preempt_mode.emits_async_safepoints() {
+        let summary = rustc_middle::middle::preempt::lookup_codegen_summary(tcx, instance);
+        if summary.body_effect == BodyEffect::Preemptible
+            && !summary.is_runtime_internal
+            && !summary.is_boundary
+            && !is_preempt_runtime_attr(tcx, instance.def_id())
+            && !is_preempt_boundary_attr(tcx, instance.def_id())
+        {
+            start_bx.mark_fn_preempt_safe(llfn);
+        }
+    }
 
     if mir::traversal::mono_reachable(&mir, tcx, instance).any(|(bb, block)| {
         (block.is_cleanup && !nop_landing_pads.contains(bb))

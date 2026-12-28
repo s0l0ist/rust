@@ -1937,6 +1937,7 @@ impl<T, E> Result<Result<T, E>, E> {
 #[rustc_no_mir_inline]
 #[cold]
 #[track_caller]
+#[cfg_attr(not(test), rustc_diagnostic_item = "result_unwrap_failed")]
 fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
     // Do the actual formatting with a `&dyn Debug` to reduce code size.
     #[inline(never)]
@@ -1956,6 +1957,7 @@ fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
 #[inline]
 #[cold]
 #[track_caller]
+#[cfg_attr(not(test), rustc_diagnostic_item = "result_unwrap_failed")]
 const fn unwrap_failed<T>(_msg: &str, _error: T) -> ! {
     panic!()
 }

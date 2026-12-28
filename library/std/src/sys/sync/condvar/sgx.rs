@@ -31,13 +31,32 @@ impl Condvar {
 
     pub unsafe fn wait(&self, mutex: &Mutex) {
         let guard = self.get().lock_pinned();
-        WaitQueue::wait(guard, || unsafe { mutex.unlock() });
-        mutex.lock()
+        #[cfg(preempt_compiler)]
+        {
+            WaitQueue::wait(guard, || unsafe { mutex.unlock_no_defer() });
+            mutex.lock_no_defer()
+        }
+        #[cfg(not(preempt_compiler))]
+        {
+            WaitQueue::wait(guard, || unsafe { mutex.unlock() });
+            mutex.lock()
+        }
     }
 
     pub unsafe fn wait_timeout(&self, mutex: &Mutex, dur: Duration) -> bool {
-        let success = WaitQueue::wait_timeout(self.get(), dur, || unsafe { mutex.unlock() });
-        mutex.lock();
+        #[cfg(preempt_compiler)]
+        let success = {
+            let success =
+                WaitQueue::wait_timeout(self.get(), dur, || unsafe { mutex.unlock_no_defer() });
+            mutex.lock_no_defer();
+            success
+        };
+        #[cfg(not(preempt_compiler))]
+        let success = {
+            let success = WaitQueue::wait_timeout(self.get(), dur, || unsafe { mutex.unlock() });
+            mutex.lock();
+            success
+        };
         success
     }
 }

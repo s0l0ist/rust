@@ -8,6 +8,8 @@ use crate::sys::pal::itron::task;
 use crate::sys::thread_local::destructors;
 
 pub fn enable() {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     #[thread_local]
     static REGISTERED: Cell<bool> = Cell::new(false);
 
@@ -19,6 +21,8 @@ pub fn enable() {
     }
 
     unsafe extern "C" fn tls_dtor(_unused: *mut u8) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         unsafe {
             destructors::run();
             crate::rt::thread_cleanup();

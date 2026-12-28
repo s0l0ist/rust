@@ -133,6 +133,7 @@ use crate::ops::ControlFlow;
 pub const trait Try: [const] FromResidual {
     /// The type of the value produced by `?` when *not* short-circuiting.
     #[unstable(feature = "try_trait_v2", issue = "84277", old_name = "try_trait")]
+    #[cfg_attr(not(test), rustc_diagnostic_item = "TryOutput")]
     type Output;
 
     /// The type of the value passed to [`FromResidual::from_residual`]
@@ -157,6 +158,7 @@ pub const trait Try: [const] FromResidual {
     /// type: that type will have a "hole" in the correct place, and will maintain the
     /// "foo-ness" of the residual so other types need to opt-in to interconversion.
     #[unstable(feature = "try_trait_v2", issue = "84277", old_name = "try_trait")]
+    #[cfg_attr(not(test), rustc_diagnostic_item = "TryResidual")]
     type Residual: Residual<Self::Output>;
 
     /// Constructs the type from its `Output` type.

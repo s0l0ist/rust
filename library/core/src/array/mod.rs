@@ -110,7 +110,11 @@ pub const fn from_fn<T: [const] Destruct, const N: usize, F>(f: F) -> [T; N]
 where
     F: [const] FnMut(usize) -> T + [const] Destruct,
 {
-    try_from_fn(NeverShortCircuit::wrap_mut_1(f)).0
+    let mut array = [const { MaybeUninit::uninit() }; N];
+    let ControlFlow::Continue(()) =
+        try_from_fn_erased(&mut array, NeverShortCircuit::wrap_mut_1(f));
+    // SAFETY: `NeverShortCircuit` is infallible, so all elements of `array` were populated.
+    unsafe { MaybeUninit::array_assume_init(array) }
 }
 
 /// Creates an array `[T; N]` where each fallible array element `T` is returned by the `cb` call.
@@ -925,7 +929,7 @@ const fn try_from_fn_erased<R: [const] Try<Output: [const] Destruct>>(
         unsafe { guard.push_unchecked(item) };
     }
 
-    mem::forget(guard);
+    guard.disarm();
     ControlFlow::Continue(())
 }
 
@@ -963,6 +967,14 @@ impl<T> Guard<'_, T> {
             self.array_mut.get_unchecked_mut(self.initialized).write(item);
             self.initialized = self.initialized.unchecked_add(1);
         }
+    }
+
+    /// Disarms the panic guard once ownership of the initialized elements passes to the caller.
+    #[rustc_no_mir_inline]
+    #[inline]
+    #[rustc_const_unstable(feature = "array_try_from_fn", issue = "89379")]
+    pub(crate) const fn disarm(self) {
+        mem::forget(self);
     }
 }
 
@@ -1011,6 +1023,13 @@ impl<T> GuardBack<'_, T> {
             self.array_mut.get_unchecked_mut(index).write(item);
             self.initialized = offset;
         }
+    }
+
+    /// Disarms the panic guard once ownership of the initialized elements passes to the caller.
+    #[rustc_no_mir_inline]
+    #[inline]
+    pub(crate) fn disarm(self) {
+        mem::forget(self);
     }
 }
 
@@ -1101,7 +1120,7 @@ const unsafe fn write<T, const N: usize>(
         // SAFETY: guard.initialized < len < N
         unsafe { guard.push_unchecked(item) };
     }
-    crate::mem::forget(guard);
+    guard.disarm();
 }
 
 /// Version of [`iter_next_chunk`] using a passed-in slice in order to avoid
@@ -1122,7 +1141,7 @@ const fn iter_next_chunk_erased<T>(
             // Unlike `try_from_fn_erased`, we want to keep the partial results,
             // so we need to defuse the guard instead of using `?`.
             let initialized = guard.initialized;
-            mem::forget(guard);
+            guard.disarm();
             return Err(initialized);
         };
 
@@ -1130,7 +1149,7 @@ const fn iter_next_chunk_erased<T>(
         unsafe { guard.push_unchecked(item) };
     }
 
-    mem::forget(guard);
+    guard.disarm();
     Ok(())
 }
 
@@ -1210,7 +1229,7 @@ unsafe fn write_back<T, const N: usize>(
         // SAFETY: guard.initialized < len < N
         unsafe { guard.push_unchecked(item) };
     }
-    crate::mem::forget(guard);
+    guard.disarm();
 }
 
 /// Version of [`iter_next_chunk_back`] using a passed-in slice
@@ -1228,7 +1247,7 @@ fn iter_next_chunk_back_erased<T>(
     while guard.initialized < guard.array_mut.len() {
         let Some(item) = iter.next_back() else {
             let initialized = guard.initialized;
-            mem::forget(guard);
+            guard.disarm();
             return Err(initialized);
         };
 
@@ -1236,6 +1255,6 @@ fn iter_next_chunk_back_erased<T>(
         unsafe { guard.push_unchecked(item) };
     }
 
-    mem::forget(guard);
+    guard.disarm();
     Ok(())
 }

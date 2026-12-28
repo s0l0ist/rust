@@ -202,6 +202,12 @@ pub struct BTreeMap<
     _marker: PhantomData<crate::boxed::Box<(K, V), A>>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<K: core::marker::PreemptValue, V: core::marker::PreemptValue> core::marker::PreemptValue
+    for BTreeMap<K, V, Global>
+{
+}
+
 #[stable(feature = "btree_drop", since = "1.7.0")]
 unsafe impl<#[may_dangle] K, #[may_dangle] V, A: AllocatorClone> Drop for BTreeMap<K, V, A> {
     fn drop(&mut self) {

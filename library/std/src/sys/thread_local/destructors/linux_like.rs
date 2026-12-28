@@ -11,7 +11,6 @@
 //! [`list`](super::list) destructor implementation as fallback.
 
 use crate::mem::transmute;
-
 pub unsafe fn register(t: *mut u8, dtor: unsafe extern "C" fn(*mut u8)) {
     /// This is necessary because the __cxa_thread_atexit_impl implementation
     /// std links to by default may be a C or C++ implementation that was not

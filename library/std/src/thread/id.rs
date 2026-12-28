@@ -74,6 +74,8 @@ impl ThreadId {
                 static COUNTER: SyncUnsafeCell<u64> = SyncUnsafeCell::new(0);
 
                 // Acquire lock.
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
                 let mut spin = 0;
                 // Miri doesn't like it when we yield here as it interferes with deterministically
                 // scheduling threads, so avoid `compare_exchange_weak` to avoid spurious yields.
@@ -123,3 +125,8 @@ impl ThreadId {
         self.0
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+impl !crate::marker::PreemptGuardFree for ThreadId {}
+#[unstable(feature = "preempt", issue = "none")]
+impl !crate::marker::PreemptValue for ThreadId {}

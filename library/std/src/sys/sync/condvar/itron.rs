@@ -66,6 +66,9 @@ impl Condvar {
             waiters.insert(waiter);
         });
 
+        #[cfg(preempt_compiler)]
+        unsafe { mutex.unlock_no_defer() };
+        #[cfg(not(preempt_compiler))]
         unsafe { mutex.unlock() };
 
         // Wait until `waiter` is removed from the queue
@@ -78,6 +81,9 @@ impl Condvar {
             }
         }
 
+        #[cfg(preempt_compiler)]
+        mutex.lock_no_defer();
+        #[cfg(not(preempt_compiler))]
         mutex.lock();
     }
 
@@ -90,6 +96,9 @@ impl Condvar {
             waiters.insert(waiter);
         });
 
+        #[cfg(preempt_compiler)]
+        unsafe { mutex.unlock_no_defer() };
+        #[cfg(not(preempt_compiler))]
         unsafe { mutex.unlock() };
 
         // Park the current task and do not wake up until the timeout elapses
@@ -116,6 +125,9 @@ impl Condvar {
         // we woke up because of `notify_*`.
         let success = self.waiters.with_locked(|waiters| unsafe { !waiters.remove(waiter) });
 
+        #[cfg(preempt_compiler)]
+        mutex.lock_no_defer();
+        #[cfg(not(preempt_compiler))]
         mutex.lock();
         success
     }

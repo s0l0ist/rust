@@ -329,6 +329,46 @@ pub struct InstrumentMcountOpts {
     pub record: bool,
 }
 
+/// Compiler-assisted conservative preemption mode controlled by `-Z preempt-mode`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default, Encodable, Decodable, StableHash)]
+pub enum PreemptMode {
+    /// Disabled (default). Preserves standard compiler behavior.
+    #[default]
+    Off,
+    /// Compiler-inserted synchronous safe points and conservative MIR deferral regions.
+    Sync,
+    /// Compiler-generated LLVM asynchronous safe-point tables and MIR deferral regions.
+    Async,
+    /// Both synchronous safe points and LLVM asynchronous safe-point tables.
+    Hybrid,
+}
+
+impl PreemptMode {
+    #[inline]
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub fn emits_sync_polls(self) -> bool {
+        matches!(self, Self::Sync | Self::Hybrid)
+    }
+
+    #[inline]
+    pub fn emits_async_safepoints(self) -> bool {
+        matches!(self, Self::Async | Self::Hybrid)
+    }
+}
+
+/// Diagnostic verbosity for compiler-assisted preemption (`-Z preempt-diagnostics`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default, Encodable, Decodable, StableHash)]
+pub enum PreemptDiagnostics {
+    #[default]
+    None,
+    Summary,
+    Detailed,
+}
+
 /// The different settings that the `-Z Instrument-mcount` flag can have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum InstrumentMcount {
@@ -3270,8 +3310,8 @@ pub(crate) mod dep_tracking {
         InstrumentMcount, InstrumentMcountOpts, InstrumentXRay, LinkerPluginLto, LlvmTpde,
         LocationDetail, LtoCli, MirStripDebugInfo, NextSolverConfig, Offload, OptLevel,
         OutFileName, OutputType, OutputTypes, PatchableFunctionEntry, PointerAuthOption, Polonius,
-        ResolveDocLinks, SourceFileHashAlgorithm, SplitDwarfKind, SwitchWithOptPath,
-        SymbolManglingVersion, WasiExecModel,
+        PreemptDiagnostics, PreemptMode, ResolveDocLinks, SourceFileHashAlgorithm, SplitDwarfKind,
+        SwitchWithOptPath, SymbolManglingVersion, WasiExecModel,
     };
     use crate::lint;
     use crate::utils::NativeLib;
@@ -3359,6 +3399,8 @@ pub(crate) mod dep_tracking {
         PatchableFunctionEntry,
         PointerAuthOption,
         Polonius,
+        PreemptDiagnostics,
+        PreemptMode,
         RelocModel,
         RelroLevel,
         RemapPathScopeComponents,

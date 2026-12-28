@@ -1694,6 +1694,22 @@ unsafe extern "C" {
         Name: *const c_char,
     ) -> Value<'ll>;
 
+    pub(crate) fn LLVMRustSetSyncScopeSingleThread<'ll>(Inst: Value<'ll>);
+
+    pub(crate) fn LLVMRustAttachPreemptMarker<'ll>(
+        Inst: Value<'ll>,
+        Kind: *const c_char,
+        KindLen: size_t,
+    );
+
+    pub(crate) fn LLVMRustMarkPreemptSafeRange<'ll>(
+        BB: &'ll BasicBlock,
+        AfterInst: Option<Value<'ll>>,
+        SectionName: *const c_char,
+        SectionNameLen: size_t,
+        EmitPCSections: bool,
+    );
+
     /// Writes a module to the specified path. Returns 0 on success.
     pub(crate) fn LLVMWriteBitcodeToFile<'ll>(M: Module<'ll>, Path: *const c_char) -> c_int;
 
@@ -2544,6 +2560,7 @@ unsafe extern "C" {
         ExtraPassesLen: size_t,
         LLVMPlugins: *const c_uchar, // See "PTR_LEN_STR".
         LLVMPluginsLen: size_t,
+        EmitsAsyncSafepoints: bool,
     ) -> LLVMRustResult;
     pub(crate) fn LLVMRustPrintModule<'ll>(
         M: Module<'ll>,

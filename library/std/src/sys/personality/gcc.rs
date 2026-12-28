@@ -357,8 +357,13 @@ cfg_select! {
         }
     }
 }
-
 unsafe fn find_eh_action(context: *mut uw::_Unwind_Context) -> Result<EHAction, ()> {
+    unsafe fn get_text_start(context: *mut uw::_Unwind_Context) -> *const u8 {
+        unsafe { uw::_Unwind_GetTextRelBase(context) }
+    }
+    unsafe fn get_data_start(context: *mut uw::_Unwind_Context) -> *const u8 {
+        unsafe { uw::_Unwind_GetDataRelBase(context) }
+    }
     unsafe {
         let lsda = uw::_Unwind_GetLanguageSpecificData(context) as *const u8;
         let mut ip_before_instr: c_int = 0;
@@ -370,8 +375,8 @@ unsafe fn find_eh_action(context: *mut uw::_Unwind_Context) -> Result<EHAction, 
             // `ip = -1` has special meaning, so use wrapping sub to allow for that
             ip: if ip_before_instr != 0 { ip } else { ip.wrapping_sub(1) },
             func_start: uw::_Unwind_GetRegionStart(context),
-            get_text_start: &|| uw::_Unwind_GetTextRelBase(context),
-            get_data_start: &|| uw::_Unwind_GetDataRelBase(context),
+            get_text_start: &|| get_text_start(context),
+            get_data_start: &|| get_data_start(context),
         };
         eh::find_eh_action(lsda, &eh_context)
     }

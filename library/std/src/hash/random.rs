@@ -69,6 +69,8 @@ impl RandomState {
         });
 
         KEYS.with(|keys| {
+            #[cfg(preempt_compiler)]
+            let _defer = crate::sys::preempt::DeferGuard::new();
             let (k0, k1) = keys.get();
             keys.set((k0.wrapping_add(1), k1));
             RandomState { k0, k1 }

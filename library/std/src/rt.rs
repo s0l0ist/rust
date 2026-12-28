@@ -50,12 +50,15 @@ macro_rules! rtprintpanic {
     }
 }
 
+#[cold]
+pub(crate) fn abort_with_message(args: crate::fmt::Arguments<'_>) -> ! {
+    rtprintpanic!("fatal runtime error: {}, aborting\n", args);
+    crate::process::abort();
+}
+
 macro_rules! rtabort {
     ($($t:tt)*) => {
-        {
-            rtprintpanic!("fatal runtime error: {}, aborting\n", format_args!($($t)*));
-            crate::process::abort();
-        }
+        crate::rt::abort_with_message(format_args!($($t)*))
     }
 }
 
@@ -108,7 +111,10 @@ fn handle_rt_panic<T>(e: Box<dyn Any + Send>) -> T {
 // Even though it is an `u8`, it only ever has 4 values. These are documented in
 // `compiler/rustc_session/src/config/sigpipe.rs`.
 #[cfg_attr(test, allow(dead_code))]
+#[preempt_uninstrumented]
 unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     // Remember the main thread ID to give it the correct name.
     // SAFETY: this is the only time and place where we call this function.
     unsafe { main_thread::set(thread::current_id()) };
@@ -149,6 +155,7 @@ pub(crate) fn cleanup() {
 // To reduce the generated code of the new `lang_start`, this function is doing
 // the real work.
 #[cfg(not(test))]
+#[rustc_preempt_boundary]
 fn lang_start_internal(
     main: &(dyn Fn() -> i32 + Sync + crate::panic::RefUnwindSafe),
     argc: isize,
@@ -171,6 +178,8 @@ fn lang_start_internal(
     panic::catch_unwind(move || {
         // SAFETY: Only called once during runtime initialization.
         unsafe { init(argc, argv, sigpipe) };
+        #[cfg(preempt_compiler)]
+        crate::sync::preempt::clear_poison();
 
         let ret_code = panic::catch_unwind(main).unwrap_or_else(move |payload| {
             // Carefully dispose of the panic payload.
@@ -196,6 +205,7 @@ fn lang_start_internal(
 
 #[cfg(not(any(test, doctest)))]
 #[lang = "start"]
+#[rustc_preempt_boundary]
 fn lang_start<T: crate::process::Termination + 'static>(
     main: fn() -> T,
     argc: isize,

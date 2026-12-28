@@ -116,6 +116,9 @@ pub struct VecDeque<
     buf: RawVec<T, A>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: core::marker::PreemptValue> core::marker::PreemptValue for VecDeque<T, Global> {}
+
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: Clone, A: Allocator + Clone> Clone for VecDeque<T, A> {
     fn clone(&self) -> Self {
@@ -173,6 +176,7 @@ impl<T> Default for VecDeque<T> {
 impl<T, A: Allocator> VecDeque<T, A> {
     /// Marginally more convenient
     #[inline]
+    #[rustc_no_mir_inline]
     fn ptr(&self) -> *mut T {
         self.buf.ptr()
     }

@@ -4,6 +4,8 @@
 
 #[cfg(target_thread_local)]
 pub fn enable() {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     use crate::ptr;
     use crate::sys::thread_local::destructors;
     use crate::sys::thread_local::key::{LazyKey, set};
@@ -17,6 +19,8 @@ pub fn enable() {
     }
 
     unsafe extern "C" fn run(_: *mut u8) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         unsafe {
             // Rust thread-local destructors should run *before* `rt::thread_cleanup`.
             destructors::run();
@@ -49,10 +53,14 @@ mod key_based {
     /// regular Rust thread-locals. This is done by deferring the execution of a TLS destructor to
     /// the next round of destruction inside the TLS destructors.
     pub fn enable() {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         unsafe { set(CLEANUP.force(), DEFER) }
     }
 
     unsafe extern "C" fn run(state: *mut u8) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         if state == DEFER {
             // Make sure that this function is run again in the next round of
             // TLS destruction. If there is no further round, there will be leaks,

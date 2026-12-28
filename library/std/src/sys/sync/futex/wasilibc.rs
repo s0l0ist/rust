@@ -39,6 +39,7 @@ pub type Primitive = u32;
 pub type SmallFutex = Atomic<SmallPrimitive>;
 pub type SmallPrimitive = u32;
 
+#[rustc_preempt_root(sync_wait)]
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
     let timespec = timeout.and_then(|t| {
         Some(libc::timespec {

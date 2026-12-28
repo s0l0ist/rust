@@ -753,6 +753,13 @@ pub enum RustcAssertVarianceKind {
     Bivariant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Decodable, Encodable, StableHash, PrintAttribute)]
+pub enum PreemptRootKind {
+    Tls,
+    ThreadId,
+    SyncWait,
+}
+
 #[derive(Clone, Debug, StableHash, Encodable, Decodable, PrintAttribute)]
 pub struct UnstableRemovedFeature {
     pub feature: Symbol,
@@ -1145,6 +1152,12 @@ pub enum AttributeKind {
     /// structurally pinning, tracked in <https://github.com/rust-lang/rust/issues/130494>.
     PinV2(Span),
 
+    /// Represents `#[preempt_uninstrumented]` and `#[preempt_uninstrumented(trampoline)]`.
+    PreemptUninstrumented {
+        span: Span,
+        trampoline: bool,
+    },
+
     /// Represents `#[prelude_import]`
     PreludeImport,
 
@@ -1472,6 +1485,15 @@ pub enum AttributeKind {
     /// See `TyAndLayout::pass_indirectly_in_non_rustic_abis` for details.
     /// Represents `#[rustc_pass_indirectly_in_non_rustic_abis]`
     RustcPassIndirectlyInNonRusticAbis(Span),
+
+    /// Represents `#[rustc_preempt_boundary]`.
+    RustcPreemptBoundary(Span),
+
+    /// Represents `#[rustc_preempt_root(...)]`.
+    RustcPreemptRoot(PreemptRootKind, Span),
+
+    /// Represents `#[rustc_preempt_runtime]`.
+    RustcPreemptRuntime(Span),
 
     /// Represents `#[rustc_preserve_ub_checks]`
     RustcPreserveUbChecks,

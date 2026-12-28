@@ -5,8 +5,9 @@
 use crate::cell::Cell;
 use crate::ptr;
 use crate::sys::thread_local::destructors;
-
 pub fn enable() {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     #[thread_local]
     static REGISTERED: Cell<bool> = Cell::new(false);
 
@@ -22,8 +23,9 @@ pub fn enable() {
             _tlv_atexit(run_dtors, ptr::null_mut());
         }
     }
-
     unsafe extern "C" fn run_dtors(_: *mut u8) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         unsafe {
             destructors::run();
             crate::rt::thread_cleanup();

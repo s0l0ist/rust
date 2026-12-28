@@ -237,6 +237,66 @@ pub const unsafe fn atomic_store<T: Copy, const ORD: AtomicOrdering, const VOLAT
     val: T,
 );
 
+/// Atomically loads a scalar value without synchronization with other threads.
+///
+/// # Safety
+///
+/// `src` must be valid and correctly aligned for an atomic load of `T`.
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn atomic_load_singlethread<T, const ORD: AtomicOrdering>(src: *const T) -> T;
+
+/// Atomically stores a scalar value without synchronization with other threads.
+///
+/// # Safety
+///
+/// `dst` must be valid and correctly aligned for an atomic store of `T`.
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn atomic_store_singlethread<T, const ORD: AtomicOrdering>(dst: *mut T, val: T);
+
+/// Enters a compiler-generated preemption deferral section.
+#[doc(hidden)]
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[rustc_diagnostic_item = "preempt_defer_enter"]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn preempt_defer_enter(cause_id: u32);
+
+/// Exits a compiler-generated preemption deferral section.
+#[doc(hidden)]
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[rustc_diagnostic_item = "preempt_defer_exit"]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn preempt_defer_exit();
+
+/// Keeps preemption deferred until the next runtime poll boundary.
+#[doc(hidden)]
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[rustc_diagnostic_item = "preempt_defer_poison"]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn preempt_defer_poison();
+
+/// Polls the runtime for a pending preemption at a compiler safepoint.
+#[doc(hidden)]
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[rustc_diagnostic_item = "preempt_safepoint_poll"]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn preempt_safepoint_poll();
+
+/// Marks a compiler-generated region as safe for preemption.
+#[doc(hidden)]
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[rustc_diagnostic_item = "preempt_region_safe"]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+pub const unsafe fn preempt_region_safe();
+
 /// Stores the value at the specified memory location, returning the old value.
 /// `T` must be an integer or pointer type.
 ///

@@ -453,7 +453,7 @@ impl RwLock {
 
     #[inline]
     pub unsafe fn read_unlock(&self) {
-        match self.state.try_update(Release, Acquire, |state| {
+        fn read_unlock_state(state: State) -> Option<State> {
             if state.addr() & QUEUED == 0 {
                 // If there are no threads queued, simply decrement the reader count.
                 let count = state.addr() - (SINGLE | LOCKED);
@@ -467,7 +467,8 @@ impl RwLock {
             } else {
                 None
             }
-        }) {
+        }
+        match self.state.try_update(Release, Acquire, read_unlock_state) {
             Ok(_) => {}
             // There are waiters queued and the lock count was moved to the tail of the queue.
             Err(state) => unsafe { self.read_unlock_contended(state) },

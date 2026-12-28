@@ -1,4 +1,6 @@
 use std::borrow::{Borrow, Cow};
+use std::ffi::CString;
+use std::hash::Hasher;
 use std::ops::Deref;
 use std::{iter, ptr};
 
@@ -10,11 +12,15 @@ use libc::{c_char, c_uint};
 use rustc_abi::{self as abi, Align, CanonAbi, Float, Signedness, Size, WrappingRange};
 use rustc_attr_ir::UnrollAttr;
 use rustc_codegen_ssa::MemFlags;
-use rustc_codegen_ssa::common::{IntPredicate, RealPredicate, SynchronizationScope};
+use rustc_codegen_ssa::common::{
+    IntPredicate, PreemptMarkerKind, RealPredicate, SynchronizationScope,
+};
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::mir::place::PlaceRef;
 use rustc_codegen_ssa::traits::*;
 use rustc_data_structures::small_c_str::SmallCStr;
+use rustc_data_structures::stable_hash::StableHasher;
+use rustc_hashes::Hash64;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
 use rustc_middle::ty::layout::{
@@ -26,7 +32,7 @@ use rustc_sanitizers::{cfi, kcfi};
 use rustc_session::config::OptLevel;
 use rustc_span::{Span, bug};
 use rustc_target::callconv::{FnAbi, PassMode};
-use rustc_target::spec::{Arch, HasTargetSpec, SanitizerSet, Target};
+use rustc_target::spec::{Arch, BinaryFormat, HasTargetSpec, SanitizerSet, Target};
 use smallvec::SmallVec;
 use tracing::{debug, instrument};
 
@@ -322,6 +328,122 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
 
     fn set_span(&mut self, span: rustc_span::Span) {
         self.span = span;
+    }
+
+    fn register_preempt_cause_site(
+        &mut self,
+        span: Span,
+        instance: Instance<'tcx>,
+        cause_kind_val: Value<'ll>,
+    ) -> Value<'ll> {
+        if !self.cx.tcx.sess.opts.unstable_opts.preempt_emit_causes {
+            return cause_kind_val;
+        }
+
+        let Some(cause_kind) = self
+            .const_to_opt_u128(cause_kind_val, false)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            return cause_kind_val;
+        };
+
+        let tcx = self.cx.tcx;
+        let (file_name, line, column) = if span.is_dummy() {
+            ("<unknown>".to_owned(), 0, 0)
+        } else {
+            let source_map = tcx.sess.source_map();
+            let lo = span.lo();
+            let hi = span.hi();
+            let files = source_map.files();
+            let valid_span = files
+                .partition_point(|source_file| source_file.start_pos <= lo)
+                .checked_sub(1)
+                .is_some_and(|idx| files[idx].contains(lo) && files[idx].contains(hi));
+            if valid_span {
+                let loc = source_map.lookup_char_pos(lo);
+                (
+                    loc.file.name.prefer_local_unconditionally().to_string(),
+                    u32::try_from(loc.line).unwrap_or(0),
+                    u32::try_from(loc.col.0).unwrap_or(0),
+                )
+            } else {
+                ("<unknown>".to_owned(), 0, 0)
+            }
+        };
+        let symbol_name = tcx.symbol_name(instance).name.to_owned();
+        let symbol_len = match u32::try_from(symbol_name.len()) {
+            Ok(len) => len,
+            Err(_) => return cause_kind_val,
+        };
+        let file_len = match u32::try_from(file_name.len()) {
+            Ok(len) => len,
+            Err(_) => return cause_kind_val,
+        };
+
+        let mut hasher = StableHasher::new();
+        hasher.write_u64(symbol_name.len() as u64);
+        hasher.write(symbol_name.as_bytes());
+        hasher.write_u64(file_name.len() as u64);
+        hasher.write(file_name.as_bytes());
+        hasher.write_u32(line);
+        hasher.write_u32(column);
+        hasher.write_u32(cause_kind);
+        let hash = hasher.finish::<Hash64>().as_u64();
+        let folded = (hash ^ (hash >> 32)) as u32;
+        let site_id = 0x8000_0000 | (folded & 0x7fff_ffff);
+
+        if !self
+            .cx
+            .preempt_cause_sites
+            .as_ref()
+            .expect("preemption cause tracking is enabled")
+            .borrow_mut()
+            .insert(site_id)
+        {
+            return self.const_u32(site_id);
+        }
+
+        let cx = self.cx;
+        let symbol_bytes = cx.const_bytes(symbol_name.as_bytes());
+        let symbol_ptr = cx.static_addr_of_impl(symbol_bytes, Align::ONE, None);
+        let file_bytes = cx.const_bytes(file_name.as_bytes());
+        let file_ptr = cx.static_addr_of_impl(file_bytes, Align::ONE, None);
+        let record = cx.const_struct(&[
+            symbol_ptr,
+            file_ptr,
+            cx.const_u32(site_id),
+            cx.const_u32(cause_kind),
+            cx.const_u32(line),
+            cx.const_u32(column),
+            cx.const_u32(symbol_len),
+            cx.const_u32(file_len),
+        ]);
+        let record_name = CString::new(format!("__rust_preempt_cause_{site_id:08x}")).unwrap();
+        let global = llvm::add_global(cx.llmod, cx.val_ty(record), &record_name);
+        llvm::set_initializer(global, record);
+        llvm::set_linkage(global, llvm::Linkage::LinkOnceODRLinkage);
+        llvm::set_visibility(global, llvm::Visibility::Hidden);
+        llvm::set_global_constant(global, true);
+        llvm::set_alignment(global, tcx.data_layout.pointer_align());
+        llvm::set_section(
+            global,
+            match tcx.sess.target.binary_format {
+                BinaryFormat::Elf => c".preempt_causes",
+                BinaryFormat::MachO => c"__DATA,__preempt_cs",
+                BinaryFormat::Coff => c".preemptc",
+                _ => c".preempt_causes",
+            },
+        );
+        if cx.target_spec().supports_comdat() {
+            llvm::set_comdat(cx.llmod, global, &record_name);
+        }
+        cx.preempt_cause_globals
+            .as_ref()
+            .expect("preemption cause tracking is enabled")
+            .borrow_mut()
+            .push(global);
+
+        self.const_u32(site_id)
     }
 
     fn append_block(cx: &'a CodegenCx<'ll, 'tcx>, llfn: Value<'ll>, name: &str) -> &'ll BasicBlock {
@@ -736,10 +858,32 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         volatile: bool,
         size: Size,
     ) -> Value<'ll> {
+        self.atomic_load_with_scope(
+            ty,
+            ptr,
+            order,
+            volatile,
+            size,
+            SynchronizationScope::CrossThread,
+        )
+    }
+
+    fn atomic_load_with_scope(
+        &mut self,
+        ty: Type<'ll>,
+        ptr: Value<'ll>,
+        order: rustc_middle::ty::AtomicOrdering,
+        volatile: bool,
+        size: Size,
+        scope: SynchronizationScope,
+    ) -> Value<'ll> {
         unsafe {
             let load = llvm::LLVMBuildLoad2(self.llbuilder(), ty, ptr, UNNAMED);
             // Set atomic ordering
             llvm::LLVMSetOrdering(load, AtomicOrdering::from_generic(order));
+            if matches!(scope, SynchronizationScope::SingleThread) {
+                llvm::LLVMRustSetSyncScopeSingleThread(load);
+            }
             if volatile {
                 llvm::LLVMSetVolatile(load, llvm::TRUE);
             }
@@ -995,18 +1139,105 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         volatile: bool,
         size: Size,
     ) {
+        self.atomic_store_with_scope(
+            val,
+            ptr,
+            order,
+            volatile,
+            size,
+            SynchronizationScope::CrossThread,
+        )
+    }
+
+    fn atomic_store_with_scope(
+        &mut self,
+        val: Value<'ll>,
+        ptr: Value<'ll>,
+        order: rustc_middle::ty::AtomicOrdering,
+        volatile: bool,
+        size: Size,
+        scope: SynchronizationScope,
+    ) {
         debug!("Store {:?} -> {:?}", val, ptr);
         assert_eq!(self.cx.type_kind(self.cx.val_ty(ptr)), TypeKind::Pointer);
         unsafe {
             let store = llvm::LLVMBuildStore(self.llbuilder(), val, ptr);
             // Set atomic ordering
             llvm::LLVMSetOrdering(store, AtomicOrdering::from_generic(order));
+            if matches!(scope, SynchronizationScope::SingleThread) {
+                llvm::LLVMRustSetSyncScopeSingleThread(store);
+            }
             if volatile {
                 llvm::LLVMSetVolatile(store, llvm::TRUE);
             }
             // LLVM requires the alignment of atomic stores to be at least the size of the type.
             llvm::LLVMSetAlignment(store, size.bytes() as c_uint);
         }
+    }
+
+    fn preempt_compiler_barrier(
+        &mut self,
+        _span: Span,
+        marker: Option<PreemptMarkerKind>,
+        funclet: Option<&Funclet<'ll>>,
+    ) {
+        self.atomic_fence(
+            rustc_middle::ty::AtomicOrdering::SeqCst,
+            SynchronizationScope::SingleThread,
+        );
+        let fty = self.cx.type_func(&[], self.type_void());
+        let cons = "~{memory}";
+        let asm = "";
+        let inline_asm = unsafe {
+            llvm::LLVMGetInlineAsm(
+                fty,
+                asm.as_ptr(),
+                asm.len(),
+                cons.as_ptr(),
+                cons.len(),
+                llvm::TRUE,
+                llvm::FALSE,
+                llvm::AsmDialect::Att,
+                llvm::FALSE,
+            )
+        };
+        let call = self.call(fty, None, None, inline_asm, ReturnSlot::Direct, &[], funclet, None);
+        let tag = marker.map_or("", PreemptMarkerKind::as_str);
+        unsafe {
+            llvm::LLVMRustAttachPreemptMarker(call, tag.as_ptr() as *const c_char, tag.len());
+        }
+    }
+
+    fn preempt_block_checkpoint(&mut self, bb: &'ll BasicBlock) -> Option<Value<'ll>> {
+        unsafe { llvm::LLVMRustGetLastInstruction(bb) }
+    }
+
+    fn mark_preempt_safe_range(&mut self, bb: &'ll BasicBlock, after_inst: Option<Value<'ll>>) {
+        let (section, emit_pcsections) = match self.tcx.sess.target.binary_format {
+            BinaryFormat::Elf => (".preempt_safepoints", true),
+            BinaryFormat::MachO => ("__TEXT,__preempt_sp", false),
+            BinaryFormat::Coff => (".preemptsp", false),
+            _ => (".preempt_safepoints", false),
+        };
+        unsafe {
+            llvm::LLVMRustMarkPreemptSafeRange(
+                bb,
+                after_inst,
+                section.as_ptr() as *const c_char,
+                section.len(),
+                emit_pcsections,
+            );
+        }
+    }
+
+    fn mark_fn_preempt_no_safepoints(&mut self, llfn: Value<'ll>) {
+        let attr = llvm::CreateAttrString(self.cx.llcx, "rust-preempt-no-safepoints");
+        attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &[attr]);
+    }
+
+    fn mark_fn_preempt_safe(&mut self, llfn: Value<'ll>) {
+        let attr = llvm::CreateAttrString(self.cx.llcx, "rust-preempt-safe");
+        attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &[attr]);
     }
 
     fn ptr_mask(&mut self, ptr: Self::Value, mask: Self::Value) -> Self::Value {

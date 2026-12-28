@@ -79,6 +79,8 @@ impl LazyKey {
 
     #[cold]
     unsafe fn init(&'static self) -> Key {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         if self.dtor.is_some() {
             let mut pending = c::FALSE;
             let r = unsafe {
@@ -148,6 +150,7 @@ unsafe impl Send for LazyKey {}
 unsafe impl Sync for LazyKey {}
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn set(key: Key, val: *mut u8) {
     let r = unsafe { c::TlsSetValue(key, val.cast()) };
     // According to MS documentation, `TlsSetValue` returns zero "if it fails"
@@ -157,6 +160,7 @@ pub unsafe fn set(key: Key, val: *mut u8) {
 }
 
 #[inline]
+#[rustc_preempt_root(tls)]
 pub unsafe fn get(key: Key) -> *mut u8 {
     unsafe { c::TlsGetValue(key).cast() }
 }

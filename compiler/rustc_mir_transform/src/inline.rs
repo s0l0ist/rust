@@ -11,6 +11,10 @@ use rustc_hir::def_id::DefId;
 use rustc_index::Idx;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
+use rustc_middle::middle::preempt::{
+    has_preempt_uninstrumented_attr, is_preempt_boundary_attr, is_preempt_runtime_attr,
+    preempt_root_kind,
+};
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{
@@ -18,7 +22,7 @@ use rustc_middle::ty::{
     Unnormalized,
 };
 use rustc_session::config::{DebugInfo, OptLevel};
-use rustc_span::{Spanned, bug};
+use rustc_span::{Spanned, bug, sym};
 use tracing::{debug, instrument, trace, trace_span};
 
 use crate::cost_checker::{CostChecker, is_call_like};
@@ -109,6 +113,11 @@ trait Inliner<'tcx> {
 
     /// Should inlining happen for a given callee?
     fn should_inline_for_callee(&self, def_id: DefId) -> bool;
+
+    /// Should inlining happen for the resolved callee instance's `DefId`?
+    fn should_inline_for_resolved_callee(&self, _resolved_def_id: DefId) -> bool {
+        true
+    }
 
     fn check_codegen_attributes_extra(
         &self,
@@ -280,6 +289,8 @@ struct NormalInliner<'tcx> {
     /// Indicates that the caller is #[inline] and just calls another function,
     /// and thus we can inline less into it as it'll be inlined itself.
     caller_is_inline_forwarder: bool,
+    /// Whether preemption analysis already excludes this caller from the safe section.
+    caller_has_direct_preempt_hazard: bool,
 }
 
 impl<'tcx> NormalInliner<'tcx> {
@@ -292,6 +303,13 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
     fn new(tcx: TyCtxt<'tcx>, def_id: DefId, body: &Body<'tcx>) -> Self {
         let typing_env = body.typing_env(tcx);
         let codegen_fn_attrs = tcx.codegen_fn_attrs(def_id);
+        let caller_has_direct_preempt_hazard = tcx
+            .sess
+            .opts
+            .unstable_opts
+            .preempt_mode
+            .is_enabled()
+            && body_has_direct_preempt_hazard(tcx, body);
 
         Self {
             tcx,
@@ -304,6 +322,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
                 codegen_fn_attrs.inline,
                 InlineAttr::Hint | InlineAttr::Always | InlineAttr::Force { .. }
             ) && body_is_forwarder(body),
+            caller_has_direct_preempt_hazard,
         }
     }
 
@@ -327,8 +346,23 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         self.changed
     }
 
-    fn should_inline_for_callee(&self, _: DefId) -> bool {
+    fn should_inline_for_callee(&self, callee_def_id: DefId) -> bool {
+        if self.tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
+            let is_mem_forget = self.tcx.is_diagnostic_item(sym::mem_forget, callee_def_id);
+            if preempt_root_kind(self.tcx, callee_def_id).is_some()
+                || is_preempt_runtime_attr(self.tcx, callee_def_id)
+                || is_preempt_boundary_attr(self.tcx, callee_def_id)
+                || has_preempt_uninstrumented_attr(self.tcx, callee_def_id)
+                || is_mem_forget
+            {
+                return false;
+            }
+        }
         true
+    }
+
+    fn should_inline_for_resolved_callee(&self, resolved_def_id: DefId) -> bool {
+        self.should_inline_for_callee(resolved_def_id)
     }
 
     fn check_codegen_attributes_extra(
@@ -360,6 +394,13 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
 
         if let Some(_) = callee_body.tainted_by_errors {
             return Err("body has errors");
+        }
+
+        if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+            && !self.caller_has_direct_preempt_hazard
+            && body_has_direct_preempt_hazard(tcx, callee_body)
+        {
+            return Err("callee has direct preemption hazard");
         }
 
         if self.past_depth_limit() && callee_body.basic_blocks.len() > 1 {
@@ -477,6 +518,23 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
     fn on_inline_failure(&self, _: &CallSite<'tcx>, _: &'static str) {}
 }
 
+fn body_has_direct_preempt_hazard<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+    body.basic_blocks.iter().any(|block| match &block.terminator.kind {
+        TerminatorKind::InlineAsm { .. } => true,
+        TerminatorKind::Call { func, .. } => {
+            let func_ty = func.ty(&body.local_decls, tcx);
+            if let ty::FnDef(did, _) = func_ty.kind() {
+                tcx.is_foreign_item(did)
+                    || preempt_root_kind(tcx, did).is_some()
+                    || !func_ty.fn_sig_abi(tcx).is_rustic_abi()
+            } else {
+                false
+            }
+        }
+        _ => false,
+    })
+}
+
 fn inline<'tcx, T: Inliner<'tcx>>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
     let def_id = body.source.def_id();
 
@@ -553,6 +611,11 @@ fn resolve_callsite<'tcx, I: Inliner<'tcx>>(
                 .unwrap();
             let mut callee =
                 Instance::try_resolve(tcx, inliner.typing_env(), def_id, args).ok().flatten()?;
+
+            if callee.def_id() != def_id && !inliner.should_inline_for_resolved_callee(callee.def_id()) {
+                debug!("not enabled for resolved callee");
+                return None;
+            }
 
             if let InstanceKind::Virtual(..) = callee.def {
                 return None;

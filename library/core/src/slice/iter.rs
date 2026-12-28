@@ -19,7 +19,6 @@ impl<T> !Iterator for [T] {}
 impl<'a, T> IntoIterator for &'a [T] {
     type Item = &'a T;
     type IntoIter = Iter<'a, T>;
-
     fn into_iter(self) -> Iter<'a, T> {
         self.iter()
     }
@@ -29,7 +28,6 @@ impl<'a, T> IntoIterator for &'a [T] {
 impl<'a, T> IntoIterator for &'a mut [T] {
     type Item = &'a mut T;
     type IntoIter = IterMut<'a, T>;
-
     fn into_iter(self) -> IterMut<'a, T> {
         self.iter_mut()
     }
@@ -189,6 +187,7 @@ impl<T> AsRef<[T]> for Iter<'_, T> {
 /// [slices]: slice
 #[stable(feature = "rust1", since = "1.0.0")]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
+#[rustc_diagnostic_item = "SliceIterMut"]
 pub struct IterMut<'a, T: 'a> {
     /// The pointer to the next element to return, or the past-the-end location
     /// if the iterator is empty.

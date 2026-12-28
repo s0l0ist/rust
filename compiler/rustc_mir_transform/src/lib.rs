@@ -52,6 +52,7 @@ mod lint;
 mod lint_tail_expr_drop_order;
 mod liveness;
 mod patch;
+mod preempt;
 mod shim;
 mod ssa;
 mod trivial_const;
@@ -223,6 +224,7 @@ pub fn provide(providers: &mut Providers) {
     shim::provide(&mut providers.queries);
     cross_crate_inline::provide(&mut providers.queries);
     body_is_nounwind::provide(&mut providers.queries);
+    preempt::provide(&mut providers.queries);
     providers.hooks.find_noop_landing_pads_for_instance =
         remove_noop_landing_pads::find_noop_landing_pads_for_instance;
     providers.queries = query::Providers {

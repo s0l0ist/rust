@@ -33,7 +33,6 @@ pub(super) mod id {
             pub(crate) fn get() -> Option<ThreadId> {
                 ID.get()
             }
-
             pub(super) fn set(id: ThreadId) {
                 ID.set(Some(id))
             }
@@ -55,7 +54,6 @@ pub(super) mod id {
                 let id48 = ID48.get().addr() as u64;
                 ThreadId::from_u64((id48 << 48) + (id32 << 32) + (id16 << 16) + id0)
             }
-
             pub(super) fn set(id: ThreadId) {
                 let val = id.as_u64().get();
                 ID0.set(ptr::without_provenance_mut(val as usize));
@@ -77,7 +75,6 @@ pub(super) mod id {
                 let id32 = ID32.get().addr() as u64;
                 ThreadId::from_u64((id32 << 32) + id0)
             }
-
             pub(super) fn set(id: ThreadId) {
                 let val = id.as_u64().get();
                 ID0.set(ptr::without_provenance_mut(val as usize));
@@ -95,7 +92,6 @@ pub(super) mod id {
                 let id = ID.get().addr() as u64;
                 ThreadId::from_u64(id)
             }
-
             pub(super) fn set(id: ThreadId) {
                 let val = id.as_u64().get();
                 ID.set(ptr::without_provenance_mut(val as usize));
@@ -104,10 +100,17 @@ pub(super) mod id {
     }
 
     #[inline]
+    #[rustc_preempt_root(thread_id)]
     pub(super) fn get_or_init() -> ThreadId {
         get().unwrap_or_else(
             #[cold]
             || {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                #[cfg(preempt_compiler)]
+                if let Some(id) = get() {
+                    return id;
+                }
                 let id = ThreadId::new();
                 id::set(id);
                 id
@@ -119,6 +122,8 @@ pub(super) mod id {
 /// Tries to set the thread handle for the current thread. Fails if a handle was
 /// already set or if the thread ID of `thread` would change an already-set ID.
 pub(super) fn set_current(thread: Thread) -> Result<(), Thread> {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     if CURRENT.get() != NONE {
         return Err(thread);
     }
@@ -161,6 +166,7 @@ pub(super) fn set_current(thread: Thread) -> Result<(), Thread> {
 #[inline]
 #[must_use]
 #[unstable(feature = "current_thread_id", issue = "147194")]
+#[rustc_preempt_root(thread_id)]
 pub fn current_id() -> ThreadId {
     // If accessing the persistent thread ID takes multiple TLS accesses, try
     // to retrieve it from the current thread handle, which will only take one
@@ -187,6 +193,7 @@ pub(crate) fn current_os_id() -> u64 {
 
 /// Gets a reference to the handle of the thread that invokes it, if the handle
 /// has been initialized.
+#[rustc_preempt_root(thread_id)]
 fn try_with_current<F, R>(f: F) -> R
 where
     F: FnOnce(Option<&Thread>) -> R,
@@ -235,12 +242,21 @@ where
     })
 }
 
+#[cfg(preempt_compiler)]
+unsafe fn clone_raw_current(current: *mut ()) -> Thread {
+    let current = unsafe { ManuallyDrop::new(Thread::from_raw(current)) };
+    (*current).clone()
+}
+
 /// Gets a handle to the thread that invokes it. If the handle stored in thread-
 /// local storage was already destroyed, this creates a new unnamed temporary
 /// handle to allow thread parking in nearly all situations.
 pub(crate) fn current_or_unnamed() -> Thread {
     let current = CURRENT.get();
     if current > DESTROYED {
+        #[cfg(preempt_compiler)]
+        unsafe { clone_raw_current(current) }
+        #[cfg(not(preempt_compiler))]
         unsafe {
             let current = ManuallyDrop::new(Thread::from_raw(current));
             (*current).clone()
@@ -274,20 +290,41 @@ pub(crate) fn current_or_unnamed() -> Thread {
 /// ```
 #[must_use]
 #[stable(feature = "rust1", since = "1.0.0")]
+#[rustc_preempt_root(thread_id)]
 pub fn current() -> Thread {
     let current = CURRENT.get();
-    if current > DESTROYED {
-        unsafe {
-            let current = ManuallyDrop::new(Thread::from_raw(current));
-            (*current).clone()
+    #[cfg(preempt_compiler)]
+    {
+        if current > DESTROYED { unsafe { clone_raw_current(current) } } else { init_current(current) }
+    }
+    #[cfg(not(preempt_compiler))]
+    {
+        if current > DESTROYED {
+            unsafe {
+                let current = ManuallyDrop::new(Thread::from_raw(current));
+                (*current).clone()
+            }
+        } else {
+            init_current(current)
         }
-    } else {
-        init_current(current)
     }
 }
 
 #[cold]
 fn init_current(current: *mut ()) -> Thread {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
+    #[cfg(preempt_compiler)]
+    let current = {
+        let _ = current;
+        // Re-read under deferral in case a sibling task initialized `CURRENT`
+        // while this task was preempted before entering `init_current`.
+        let current = CURRENT.get();
+        if current > DESTROYED {
+            return unsafe { clone_raw_current(current) };
+        }
+        current
+    };
     if current == NONE {
         CURRENT.set(BUSY);
         // If the thread ID was initialized already, use it.

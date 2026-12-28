@@ -535,6 +535,13 @@ pub fn std_cargo(
     cargo: &mut Cargo,
     crates: &[String],
 ) {
+    if let Some(mode) = builder.config.rust_preempt_mode.as_deref()
+        && mode != "off"
+        && cargo.compiler().stage >= 1
+    {
+        cargo.rustflag(&format!("-Zpreempt-mode={mode}"));
+    }
+
     // rustc already ensures that it builds with the minimum deployment
     // target, so ideally we shouldn't need to do anything here.
     //

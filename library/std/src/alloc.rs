@@ -149,6 +149,7 @@ use crate::{hint, mem, ptr};
 ///
 /// [global_allocator]: GlobalAlloc#the-global_allocator-attribute
 #[stable(feature = "alloc_system_type", since = "1.28.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "preempt_self_contained_deferred")]
 #[derive(Copy, Debug)]
 #[derive_const(Clone, Default)]
 pub struct System;
@@ -484,6 +485,8 @@ pub mod __default_lib_allocator {
 
     #[rustc_std_internal_symbol]
     pub unsafe extern "C" fn __rdl_alloc(size: usize, align: usize) -> *mut u8 {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         // SAFETY: see the guarantees expected by `Layout::from_size_align` and
         // `GlobalAlloc::alloc`.
         unsafe {
@@ -494,6 +497,8 @@ pub mod __default_lib_allocator {
 
     #[rustc_std_internal_symbol]
     pub unsafe extern "C" fn __rdl_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         // SAFETY: see the guarantees expected by `Layout::from_size_align` and
         // `GlobalAlloc::dealloc`.
         unsafe { imp::dealloc(ptr, Layout::from_size_align_unchecked(size, align)) }
@@ -506,6 +511,8 @@ pub mod __default_lib_allocator {
         align: usize,
         new_size: usize,
     ) -> *mut u8 {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         // SAFETY: see the guarantees expected by `Layout::from_size_align` and
         // `GlobalAlloc::realloc`.
         unsafe {
@@ -516,6 +523,8 @@ pub mod __default_lib_allocator {
 
     #[rustc_std_internal_symbol]
     pub unsafe extern "C" fn __rdl_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
         // SAFETY: see the guarantees expected by `Layout::from_size_align` and
         // `GlobalAlloc::alloc_zeroed`.
         unsafe {

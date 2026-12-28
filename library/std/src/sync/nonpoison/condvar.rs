@@ -46,6 +46,7 @@ use crate::time::{Duration, Instant};
 /// [`poison::Mutex`]: crate::sync::poison::Mutex
 /// [`poison::Condvar`]: crate::sync::poison::Condvar
 #[unstable(feature = "nonpoison_condvar", issue = "134645")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "NonPoisonCondvar")]
 pub struct Condvar {
     inner: sys::Condvar,
 }
@@ -442,3 +443,6 @@ impl Default for Condvar {
         Condvar::new()
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl crate::marker::PreemptValue for Condvar {}

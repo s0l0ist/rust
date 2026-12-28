@@ -2552,3 +2552,8 @@ fn assert_covariance() {
         d
     }
 }
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: crate::marker::PreemptValue, S: crate::marker::PreemptValue>
+    crate::marker::PreemptValue for HashSet<T, S, Global>
+{
+}

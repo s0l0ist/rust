@@ -1190,6 +1190,119 @@ impl<'tcx> Ty<'tcx> {
         self.is_trivially_freeze() || tcx.is_freeze_raw(typing_env.as_query_input(self))
     }
 
+    /// Checks whether values of this type implement `PreemptGuardFree`.
+    pub fn is_preempt_guard_free(
+        self,
+        tcx: TyCtxt<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+    ) -> bool {
+        self.is_trivially_preempt_guard_free()
+            || (tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+                && {
+                    let ty = tcx.erase_and_anonymize_regions(self);
+                    tcx.is_preempt_guard_free_raw(typing_env.as_query_input(ty))
+                })
+    }
+
+    /// Checks whether values of this type implement `PreemptValue`.
+    pub fn is_preempt_value(self, tcx: TyCtxt<'tcx>, typing_env: ty::TypingEnv<'tcx>) -> bool {
+        if matches!(self.kind(), ty::RawPtr(..)) {
+            return false;
+        }
+        if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
+            return self.is_trivially_preempt_value_inner(false);
+        }
+        self.is_trivially_preempt_value() || {
+            let ty = tcx.erase_and_anonymize_regions(self);
+            tcx.is_preempt_value_raw(typing_env.as_query_input(ty))
+        }
+    }
+
+    /// Fast path helper for testing if a type is `PreemptGuardFree`.
+    pub fn is_trivially_preempt_guard_free(self) -> bool {
+        match self.kind() {
+            ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Bool
+            | ty::Char
+            | ty::Str
+            | ty::Never
+            | ty::Ref(..)
+            | ty::RawPtr(_, _)
+            | ty::FnDef(..)
+            | ty::FnPtr(..)
+            | ty::Error(_) => true,
+            ty::Tuple(fields) => fields.iter().all(Self::is_trivially_preempt_guard_free),
+            ty::Pat(ty, _) | ty::Slice(ty) | ty::Array(ty, _) => {
+                ty.is_trivially_preempt_guard_free()
+            }
+            ty::Adt(..)
+            | ty::Bound(..)
+            | ty::Closure(..)
+            | ty::CoroutineClosure(..)
+            | ty::Dynamic(..)
+            | ty::Foreign(_)
+            | ty::Coroutine(..)
+            | ty::CoroutineWitness(..)
+            | ty::UnsafeBinder(_)
+            | ty::Infer(_)
+            | ty::Alias(..)
+            | ty::Param(_)
+            | ty::Placeholder(_) => false,
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
+        }
+    }
+
+    /// Fast path helper for testing if a type is `PreemptValue`.
+    pub fn is_trivially_preempt_value(self) -> bool {
+        self.is_trivially_preempt_value_inner(true)
+    }
+
+    fn is_trivially_preempt_value_inner(self, include_refs: bool) -> bool {
+        match self.kind() {
+            ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Bool
+            | ty::Char
+            | ty::Str
+            | ty::Never
+            | ty::FnDef(..)
+            | ty::FnPtr(..)
+            | ty::Error(_) => true,
+            ty::Ref(_, inner, _) if include_refs => {
+                inner.is_trivially_preempt_value_inner(include_refs)
+            }
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| field.is_trivially_preempt_value_inner(include_refs)),
+            ty::Pat(ty, _) | ty::Slice(ty) | ty::Array(ty, _) => {
+                ty.is_trivially_preempt_value_inner(include_refs)
+            }
+            ty::Adt(..)
+            | ty::Bound(..)
+            | ty::Closure(..)
+            | ty::CoroutineClosure(..)
+            | ty::Dynamic(..)
+            | ty::Foreign(_)
+            | ty::Coroutine(..)
+            | ty::CoroutineWitness(..)
+            | ty::UnsafeBinder(_)
+            | ty::Infer(_)
+            | ty::Alias(..)
+            | ty::Param(_)
+            | ty::Placeholder(_)
+            | ty::RawPtr(_, _)
+            | ty::Ref(..) => false,
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
+        }
+    }
+
     /// Fast path helper for testing if a type is `Freeze`.
     ///
     /// Returning true means the type is known to be `Freeze`. Returning

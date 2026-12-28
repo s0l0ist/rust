@@ -32,6 +32,7 @@ pub mod lib_features {
         }
     }
 }
+pub mod preempt;
 pub mod privacy;
 pub mod region;
 pub mod resolve;

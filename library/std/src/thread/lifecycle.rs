@@ -26,6 +26,8 @@ where
     F: Send,
     T: Send,
 {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     let stack_size = stack_size.unwrap_or_else(|| {
         static MIN: Atomic<usize> = AtomicUsize::new(0);
 
@@ -57,6 +59,28 @@ where
         Arc::new(Packet { scope: scope_data, result: UnsafeCell::new(None), _marker: PhantomData });
     let their_packet = my_packet.clone();
 
+#[cfg(preempt_compiler)]
+#[rustc_preempt_boundary]
+fn run_spawned_thread<'scope, F: FnOnce() -> T, T>(
+    f: MaybeDangling<F>,
+    hooks: spawnhook::ChildSpawnHooks,
+    their_packet: Arc<Packet<'scope, T>>,
+) {
+    let f = f.into_inner();
+    // SAFETY: `run_spawned_thread` is the thread entrypoint trampoline and `f` is run once.
+    let try_result = unsafe {
+        crate::panicking::catch_unwind(|| {
+            crate::sys::backtrace::__rust_begin_short_backtrace(|| hooks.inherit_and_run());
+            crate::sys::backtrace::__rust_begin_short_backtrace(f)
+        })
+    };
+    {
+        let _defer = crate::sys::preempt::DeferGuard::new();
+        unsafe { *their_packet.result.get() = Some(try_result) };
+    }
+    drop(their_packet);
+}
+
     // Pass `f` in `MaybeDangling` because actually that closure might *run longer than the lifetime of `F`*.
     // See <https://github.com/rust-lang/rust/issues/101983> for more details.
     let f = MaybeDangling::new(f);
@@ -64,6 +88,12 @@ where
     // The entrypoint of the Rust thread, after platform-specific thread
     // initialization is done.
     let rust_start = move || {
+        #[cfg(preempt_compiler)]
+        {
+            run_spawned_thread(f, hooks, their_packet);
+        }
+        #[cfg(not(preempt_compiler))]
+        {
         let f = f.into_inner();
         let try_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             crate::sys::backtrace::__rust_begin_short_backtrace(|| hooks.inherit_and_run());
@@ -73,13 +103,16 @@ where
         // closure (it is an Arc<...>) and `my_packet` will be stored in the
         // same `JoinInner` as this closure meaning the mutation will be
         // safe (not modify it and affect a value far away).
-        unsafe { *their_packet.result.get() = Some(try_result) };
+        {
+            unsafe { *their_packet.result.get() = Some(try_result) };
+        }
         // Here `their_packet` gets dropped, and if this is the last `Arc` for that packet that
         // will call `decrement_num_running_threads` and therefore signal that this thread is
         // done.
         drop(their_packet);
         // Here, the lifetime `'scope` can end. `main` keeps running for a bit
         // after that before returning itself.
+        }
     };
 
     if let Some(scope_data) = &my_packet.scope {
@@ -210,6 +243,9 @@ pub(super) struct JoinInner<'scope, T> {
     thread: Thread,
     packet: Arc<Packet<'scope, T>>,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: crate::marker::PreemptValue> crate::marker::PreemptValue for JoinInner<'_, T> {}
 
 impl<'scope, T> JoinInner<'scope, T> {
     pub(super) fn is_finished(&self) -> bool {

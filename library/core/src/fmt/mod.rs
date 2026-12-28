@@ -5,7 +5,7 @@
 use crate::cell::{Cell, Ref, RefCell, RefMut, SyncUnsafeCell, UnsafeCell};
 use crate::char::EscapeDebugExtArgs;
 use crate::hint::assert_unchecked;
-use crate::marker::{PhantomData, PointeeSized};
+use crate::marker::{PhantomData, PointeeSized, PreemptValue};
 use crate::num::imp::fmt as numfmt;
 use crate::ops::Deref;
 use crate::ptr::NonNull;
@@ -784,6 +784,9 @@ pub struct Arguments<'a> {
     template: NonNull<u8>,
     args: NonNull<rt::Argument<'a>>,
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl PreemptValue for Arguments<'_> {}
 
 /// Used by the format_args!() macro to create a fmt::Arguments object.
 #[doc(hidden)]

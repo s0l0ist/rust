@@ -523,6 +523,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                                     args.no_bound_vars().unwrap(),
                                 )
                                 .unwrap();
+                                let instance =
+                                    rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                                        bx.tcx(),
+                                        instance,
+                                    );
                                 OperandValue::Immediate(
                                     bx.get_fn_addr(
                                         instance,
@@ -542,6 +547,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                                     args,
                                     ty::ClosureKind::FnOnce,
                                 );
+                                let instance =
+                                    rustc_middle::middle::preempt::wrap_indirect_preempt_instance(
+                                        bx.cx().tcx(),
+                                        instance,
+                                    );
                                 OperandValue::Immediate(
                                     bx.cx().get_fn_addr(
                                         instance,

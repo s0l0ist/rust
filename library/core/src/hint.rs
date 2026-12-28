@@ -267,6 +267,8 @@ pub const unsafe fn assert_unchecked(cond: bool) {
 /// [`thread::yield_now`]: ../../std/thread/fn.yield_now.html
 #[inline(always)]
 #[stable(feature = "renamed_spin_loop", since = "1.49.0")]
+#[rustc_diagnostic_item = "preempt_spin_hint"]
+#[rustc_preempt_root(sync_wait)]
 pub fn spin_loop() {
     crate::cfg_select! {
         miri => {

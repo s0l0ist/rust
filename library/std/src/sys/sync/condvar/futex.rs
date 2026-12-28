@@ -42,6 +42,9 @@ impl Condvar {
         let futex_value = self.futex.load(Relaxed);
 
         // Unlock the mutex before going to sleep.
+        #[cfg(preempt_compiler)]
+        mutex.unlock_no_defer();
+        #[cfg(not(preempt_compiler))]
         mutex.unlock();
 
         // Wait, but only if there hasn't been any
@@ -49,6 +52,9 @@ impl Condvar {
         let r = futex_wait(&self.futex, futex_value, timeout);
 
         // Lock the mutex again.
+        #[cfg(preempt_compiler)]
+        mutex.lock_no_defer();
+        #[cfg(not(preempt_compiler))]
         mutex.lock();
 
         r

@@ -46,15 +46,22 @@ impl Thread {
             unsafe { drop(Box::from_raw(data)) };
             Err(io::Error::last_os_error())
         };
-
+        #[cfg_attr(preempt_compiler, rustc_preempt_boundary)]
         unsafe extern "system" fn thread_start(data: *mut c_void) -> u32 {
-            // SAFETY: we are simply recreating the box that was leaked earlier.
-            let init = unsafe { Box::from_raw(data as *mut ThreadInit) };
-            let rust_start = init.init();
+            let rust_start = {
+                #[cfg(preempt_compiler)]
+                let _defer = crate::sys::preempt::DeferGuard::new();
+                // SAFETY: we are simply recreating the box that was leaked earlier.
+                let init = unsafe { Box::from_raw(data as *mut ThreadInit) };
+                let rust_start = init.init();
 
-            // Reserve some stack space for if we otherwise run out of stack.
-            stack_overflow::reserve_stack();
+                // Reserve some stack space for if we otherwise run out of stack.
+                stack_overflow::reserve_stack();
+                rust_start
+            };
 
+            #[cfg(preempt_compiler)]
+            crate::sync::preempt::clear_poison();
             rust_start();
             0
         }

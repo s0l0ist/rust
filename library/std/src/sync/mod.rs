@@ -226,6 +226,8 @@ pub use self::reentrant_lock::{ReentrantLock, ReentrantLockGuard};
 
 #[unstable(feature = "sync_nonpoison", issue = "134645")]
 pub mod nonpoison;
+#[unstable(feature = "preempt", issue = "none")]
+pub mod preempt;
 #[unstable(feature = "sync_poison_mod", issue = "134646")]
 pub mod poison;
 

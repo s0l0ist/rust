@@ -32,6 +32,7 @@ use crate::sys::sync as sys;
 /// [`OnceLock<T>`]: crate::sync::OnceLock
 /// [`LazyLock<T, F>`]: crate::sync::LazyLock
 #[stable(feature = "rust1", since = "1.0.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "Once")]
 pub struct Once {
     inner: sys::Once,
 }
@@ -413,3 +414,6 @@ impl fmt::Debug for OnceState {
         f.debug_struct("OnceState").field("poisoned", &self.is_poisoned()).finish()
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl crate::marker::PreemptValue for Once {}

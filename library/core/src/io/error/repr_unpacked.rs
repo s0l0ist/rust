@@ -5,7 +5,6 @@
 use super::{Custom, CustomOwner, ErrorData, ErrorKind, RawOsError, SimpleMessage};
 
 type Inner = ErrorData<CustomOwner>;
-
 pub(super) struct Repr(Inner);
 
 impl Repr {

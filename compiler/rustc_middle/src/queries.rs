@@ -88,6 +88,7 @@ use crate::middle::debugger_visualizer::DebuggerVisualizerFile;
 use crate::middle::deduced_param_attrs::DeducedParamAttrs;
 use crate::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
 use crate::middle::lib_features::LibFeatures;
+use crate::middle::preempt::PreemptSummary;
 use crate::middle::privacy::EffectiveVisibilities;
 use crate::middle::resolve::{
     AstOwner, DocLinkResMap, ModChild, ResolverAstLowering, ResolverGlobalCtxt,
@@ -1720,6 +1721,14 @@ rustc_queries! {
     query is_unsafe_unpin_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
         desc { "computing whether `{}` is `UnsafeUnpin`", env.value }
     }
+    /// Query backing `Ty::is_preempt_guard_free`.
+    query is_preempt_guard_free_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
+        desc { "computing whether `{}` is `PreemptGuardFree`", env.value }
+    }
+    /// Query backing `Ty::is_preempt_value`.
+    query is_preempt_value_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
+        desc { "computing whether `{}` is `PreemptValue`", env.value }
+    }
     /// Query backing `Ty::is_unpin`.
     query is_unpin_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
         desc { "computing whether `{}` is `Unpin`", env.value }
@@ -2834,6 +2843,39 @@ rustc_queries! {
     query body_is_nounwind(def_id: DefId) -> bool {
         desc { "checking the item's body for unwinding" }
         separate_provide_extern
+    }
+
+    /// Exported compact preemption summary, decoded from metadata for external definitions.
+    query preempt_export_summary(def_id: DefId) -> PreemptSummary {
+        desc { "loading exported preemption summary" }
+        separate_provide_extern
+    }
+
+    /// Analyze a concrete monomorphized instance for preemption effects.
+    query preempt_mono_summary(key: ty::Instance<'tcx>) -> PreemptSummary {
+        desc { "analyzing preemption effects for `{}`", key }
+    }
+
+    query preempt_direct_callees(key: ty::Instance<'tcx>) -> &'tcx [ty::Instance<'tcx>] {
+        desc { "collecting direct preemption callees for `{}`", key }
+    }
+
+    query preempt_ty_is_send(key: ty::Ty<'tcx>) -> bool {
+        desc { "checking whether `{}` is `Send` for preemption analysis", key }
+    }
+
+    query preempt_def_attrs(key: DefId) -> usize {
+        desc { "collecting preemption attributes for `{}`", tcx.def_path_str(key) }
+    }
+
+    query preempt_codegen_summaries(_: ()) -> &'tcx [(rustc_data_structures::fingerprint::Fingerprint, ty::Instance<'tcx>, PreemptSummary)] {
+        desc { "analyzing crate-wide preemption summaries for codegen" }
+    }
+
+    /// Lowered and verified concrete MIR when this instance needs instrumentation.
+    query preempt_instrumented_mir(key: ty::Instance<'tcx>) -> Option<&'tcx mir::Body<'tcx>> {
+        arena_cache
+        desc { "lowering preemption instrumentation for `{}`", key }
     }
 
     /// Perform monomorphization-time checking on this item.

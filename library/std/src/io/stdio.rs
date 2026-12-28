@@ -705,9 +705,20 @@ static STDOUT: OnceLock<ReentrantLock<RefCell<LineWriter<StdoutRaw>>>> = OnceLoc
 #[stable(feature = "rust1", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "io_stdout")]
 pub fn stdout() -> Stdout {
-    Stdout {
-        inner: STDOUT
-            .get_or_init(|| ReentrantLock::new(RefCell::new(LineWriter::new(stdout_raw())))),
+    #[cfg(preempt_compiler)]
+    {
+    fn new_stdout_lock() -> ReentrantLock<RefCell<LineWriter<StdoutRaw>>> {
+        ReentrantLock::new(RefCell::new(LineWriter::new(stdout_raw())))
+    }
+
+    Stdout { inner: STDOUT.get_or_init(new_stdout_lock) }
+    }
+    #[cfg(not(preempt_compiler))]
+    {
+        Stdout {
+            inner: STDOUT
+                .get_or_init(|| ReentrantLock::new(RefCell::new(LineWriter::new(stdout_raw())))),
+        }
     }
 }
 
@@ -715,10 +726,16 @@ pub fn stdout() -> Stdout {
 // by replacing the line writer by one with zero
 // buffering capacity.
 pub(crate) fn cleanup() {
+    #[cfg(preempt_compiler)]
+    {
+    fn new_stdout_lock_for_cleanup() -> ReentrantLock<RefCell<LineWriter<StdoutRaw>>> {
+        ReentrantLock::new(RefCell::new(LineWriter::with_capacity(0, stdout_raw())))
+    }
+
     let mut initialized = false;
     let stdout = STDOUT.get_or_init(|| {
         initialized = true;
-        ReentrantLock::new(RefCell::new(LineWriter::with_capacity(0, stdout_raw())))
+        new_stdout_lock_for_cleanup()
     });
 
     if !initialized {
@@ -728,6 +745,26 @@ pub(crate) fn cleanup() {
         // otherwise cause a deadlock here.
         if let Some(lock) = stdout.try_lock() {
             *lock.borrow_mut() = LineWriter::with_capacity(0, stdout_raw());
+        }
+    }
+    }
+
+    #[cfg(not(preempt_compiler))]
+    {
+        let mut initialized = false;
+        let stdout = STDOUT.get_or_init(|| {
+            initialized = true;
+            ReentrantLock::new(RefCell::new(LineWriter::with_capacity(0, stdout_raw())))
+        });
+
+        if !initialized {
+            // The buffer was previously initialized, overwrite it here.
+            // We use try_lock() instead of lock(), because someone
+            // might have leaked a StdoutLock, which would
+            // otherwise cause a deadlock here.
+            if let Some(lock) = stdout.try_lock() {
+                *lock.borrow_mut() = LineWriter::with_capacity(0, stdout_raw());
+            }
         }
     }
 }
@@ -1119,6 +1156,8 @@ pub fn set_output_capture(sink: Option<LocalStream>) -> Option<LocalStream> {
 pub fn try_set_output_capture(
     sink: Option<LocalStream>,
 ) -> Result<Option<LocalStream>, AccessError> {
+    #[cfg(preempt_compiler)]
+    let _defer = crate::sys::preempt::DeferGuard::new();
     if sink.is_none() && !OUTPUT_CAPTURE_USED.load(Ordering::Relaxed) {
         // OUTPUT_CAPTURE is definitely None since OUTPUT_CAPTURE_USED is false.
         return Ok(None);
@@ -1140,9 +1179,10 @@ pub fn try_set_output_capture(
 ///
 /// Writing to non-blocking stdout/stderr can cause an error, which will lead
 /// this function to panic.
-fn print_to<T>(args: fmt::Arguments<'_>, global_s: fn() -> T, label: &str)
+fn print_to<T, F>(args: fmt::Arguments<'_>, global_s: F, label: &str)
 where
     T: Write,
+    F: FnOnce() -> T,
 {
     if print_to_buffer_if_capture_used(args) {
         // Successfully wrote to capture buffer.
@@ -1155,18 +1195,50 @@ where
         panic!("failed printing to {label}: {e}");
     }
 }
-
 fn print_to_buffer_if_capture_used(args: fmt::Arguments<'_>) -> bool {
+    #[cfg(preempt_compiler)]
+    struct PreservePoisonGuard {
+        was_poisoned: bool,
+    }
+
+    #[cfg(preempt_compiler)]
+    impl PreservePoisonGuard {
+        #[inline]
+        fn new() -> Self {
+            Self { was_poisoned: core::sync::preempt::check_poll_boundary_depth().1 }
+        }
+    }
+
+    #[cfg(preempt_compiler)]
+    impl Drop for PreservePoisonGuard {
+        #[inline]
+        fn drop(&mut self) {
+            if !self.was_poisoned {
+                let _ = core::sync::preempt::clear_poison();
+            }
+        }
+    }
+    fn write_to_capture(s: &Cell<Option<LocalStream>>, args: fmt::Arguments<'_>) -> Option<()> {
+        #[cfg(preempt_compiler)]
+        let _defer = crate::sys::preempt::DeferGuard::new();
+        // Note that we completely remove a local sink to write to in case
+        // our printing recursively panics/prints, so the recursive
+        // panic/print goes to the global sink instead of our local sink.
+        let w = s.take()?;
+        let _ = w.lock().unwrap_or_else(|e| e.into_inner()).write_fmt(args);
+        #[cfg(preempt_compiler)]
+        {
+            #[cfg(preempt_compiler)]
+            let _preserve_poison = PreservePoisonGuard::new();
+            s.set(Some(w));
+        }
+        #[cfg(not(preempt_compiler))]
+        s.set(Some(w));
+        Some(())
+    }
+
     OUTPUT_CAPTURE_USED.load(Ordering::Relaxed)
-        && OUTPUT_CAPTURE.try_with(|s| {
-            // Note that we completely remove a local sink to write to in case
-            // our printing recursively panics/prints, so the recursive
-            // panic/print goes to the global sink instead of our local sink.
-            s.take().map(|w| {
-                let _ = w.lock().unwrap_or_else(|e| e.into_inner()).write_fmt(args);
-                s.set(Some(w));
-            })
-        }) == Ok(Some(()))
+        && OUTPUT_CAPTURE.try_with(|s| write_to_capture(s, args)) == Ok(Some(()))
 }
 
 /// Used by impl Termination for Result to print error after `main` or a test

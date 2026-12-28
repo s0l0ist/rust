@@ -13,7 +13,6 @@ use crate::sync::once::OnceExclusiveState;
     not(target_os = "trusty"),
 ))]
 compile_error!("Using no_threads implementation on a target with threads");
-
 pub struct Once {
     state: Cell<State>,
 }

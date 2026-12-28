@@ -106,6 +106,7 @@ use crate::sync::Once;
 ///
 /// ```
 #[stable(feature = "once_cell", since = "1.70.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "OnceLock")]
 pub struct OnceLock<#[rustc_assert_variance(invariant)] T> {
     // FIXME(nonpoison_once): switch to nonpoison version once it is available
     once: Once,
@@ -765,3 +766,6 @@ unsafe impl<#[may_dangle] T> Drop for OnceLock<T> {
         }
     }
 }
+
+#[unstable(feature = "preempt", issue = "none")]
+unsafe impl<T: crate::marker::PreemptValue> crate::marker::PreemptValue for OnceLock<T> {}
