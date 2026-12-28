@@ -190,6 +190,11 @@ pub(crate) fn compose_callback_into_boundary(
     }
 
     next.returns_unknown_raw |= callee_summary.returns_unknown_raw;
+    if next.return_obligation == ReturnObligation::None {
+        next.returns_tls_value |= callee_summary.returns_tls_value;
+    } else {
+        next.returns_tls_value = false;
+    }
     next.body_effect = base.body_effect;
     next.is_boundary = base.is_boundary;
     next.is_runtime_internal = base.is_runtime_internal;

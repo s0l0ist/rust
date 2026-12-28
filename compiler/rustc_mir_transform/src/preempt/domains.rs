@@ -624,6 +624,48 @@ pub(crate) fn ty_can_carry_unknown_raw<'tcx>(
         || !ty_is_send(tcx, env, ty)
 }
 
+pub(crate) fn ty_contains_non_send_shared_ref<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = FxHashSet::default();
+    let mut steps = 0usize;
+    while let Some(cur) = pending.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        steps += 1;
+        if steps > 128 {
+            return false;
+        }
+        match cur.kind() {
+            ty::Ref(_, _, ty::Mutability::Not) => {
+                if !ty_is_send(tcx, env, cur) {
+                    return true;
+                }
+            }
+            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
+            ty::Tuple(elems) => pending.extend(elems.iter()),
+            ty::Adt(adt, args) => {
+                if adt.is_phantom_data() || adt.is_union() {
+                    continue;
+                }
+                for field in adt.all_fields() {
+                    if let Ok(field_ty) =
+                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
+                    {
+                        pending.push(field_ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn ty_contains_ptr_or_ref<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,

@@ -1558,6 +1558,9 @@ struct BorrowRef<'b> {
     borrow: &'b Cell<BorrowCounter>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+impl !crate::marker::PreemptGuardFree for BorrowRef<'_> {}
+
 impl<'b> BorrowRef<'b> {
     #[inline]
     const fn new(borrow: &'b Cell<BorrowCounter>) -> Option<BorrowRef<'b>> {
@@ -1624,6 +1627,8 @@ pub struct Ref<'b, T: ?Sized + 'b> {
     borrow: BorrowRef<'b>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for Ref<'_, T> {}
 #[unstable(feature = "preempt", issue = "none")]
 impl<T: ?Sized> !crate::marker::PreemptValue for Ref<'_, T> {}
 
@@ -2054,6 +2059,9 @@ struct BorrowRefMut<'b> {
     borrow: &'b Cell<BorrowCounter>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+impl !crate::marker::PreemptGuardFree for BorrowRefMut<'_> {}
+
 #[rustc_const_unstable(feature = "const_ref_cell", issue = "137844")]
 const impl Drop for BorrowRefMut<'_> {
     #[inline]
@@ -2111,6 +2119,8 @@ pub struct RefMut<'b, T: ?Sized + 'b> {
     marker: PhantomData<&'b mut T>,
 }
 
+#[unstable(feature = "preempt", issue = "none")]
+impl<T: ?Sized> !crate::marker::PreemptGuardFree for RefMut<'_, T> {}
 #[unstable(feature = "preempt", issue = "none")]
 impl<T: ?Sized> !crate::marker::PreemptValue for RefMut<'_, T> {}
 

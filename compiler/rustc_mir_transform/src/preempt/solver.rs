@@ -693,6 +693,13 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             if tls_key_is_freeze {
                 summary.primary_cause = DeferralCauseKind::ThreadIdentity;
             }
+        } else if matches!(
+            root,
+            rustc_middle::middle::preempt::PreemptRootKind::Tls
+                | rustc_middle::middle::preempt::PreemptRootKind::ThreadId
+        ) && !is_unit_or_unit_result(tcx, ret_ty)
+        {
+            summary.returns_tls_value = true;
         }
         return Some(summary);
     }
@@ -795,8 +802,9 @@ fn callback_instances<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<
         .collect()
 }
 
-fn is_unit_or_unit_result<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+pub(crate) fn is_unit_or_unit_result<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     match ty.kind() {
+        ty::Never => true,
         ty::Tuple(elems) => elems.is_empty(),
         ty::Adt(adt, args) if tcx.is_diagnostic_item(rustc_span::sym::Result, adt.did()) => {
             args.types().next().is_some_and(|ok_ty| {

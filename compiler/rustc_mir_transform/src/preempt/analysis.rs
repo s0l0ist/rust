@@ -17,7 +17,7 @@ use super::domains::{
     SyncTargetSet, operand_is_global_static, operand_sync_targets, place_sync_targets,
     ptr_like_pointee, rvalue_arg_dep_mask, rvalue_is_global_static,
     rvalue_is_mutable_global_static, rvalue_uses_any, transfer_block_liveness_backward,
-    ty_can_carry_unknown_raw, ty_contains_fn_ptr, ty_owns_dyn,
+    ty_can_carry_unknown_raw, ty_contains_fn_ptr, ty_contains_non_send_shared_ref, ty_owns_dyn,
 };
 pub(crate) use super::solver::{fully_monomorphized_body, is_naked_fn};
 use super::sync_locks::{
@@ -104,6 +104,7 @@ struct AnalysisState {
     has_sync_release: bool,
     has_thread_id: bool,
     has_thread_local_ref: bool,
+    has_tls_value_read: bool,
     tied_args_mask: u64,
     stores_arg_to_upvar: bool,
     unknown_raw_args_mask: u64,
@@ -165,6 +166,7 @@ impl AnalysisState {
             has_thread_id: preempt_root_kind(tcx, instance.def_id())
                 == Some(rustc_middle::middle::preempt::PreemptRootKind::ThreadId),
             has_thread_local_ref: false,
+            has_tls_value_read: false,
             tied_args_mask: 0,
             stores_arg_to_upvar: false,
             unknown_raw_args_mask: 0,
@@ -333,6 +335,13 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         && (!analysis.domains.local_is_guard_free(tcx, env, body, RETURN_PLACE)
             || (!analysis.domains.local_is_preempt_value(tcx, env, body, RETURN_PLACE)
                 && analysis.domains.local_needs_drop(tcx, env, body, RETURN_PLACE)));
+    let tls_returns_non_sync_ref = (analysis.has_tls_value_read
+        || analysis.has_thread_id
+        || analysis.has_thread_local_ref)
+        && ty_contains_non_send_shared_ref(tcx, env, output_ty)
+        && !body.args_iter().any(|local| {
+            ty_contains_non_send_shared_ref(tcx, env, body.local_decls[local].ty)
+        });
     let returns_poison = poison_reaches_return(body, &poison_union(&analysis));
     let local_returns_poison = poison_reaches_return(body, &analysis.poison);
     let return_obligation = if returns_poison {
@@ -342,6 +351,7 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         || !analysis.domains.local_is_guard_free(tcx, env, body, RETURN_PLACE)
         || sync_returns_guard
         || thread_id_returns_guard
+        || tls_returns_non_sync_ref
     {
         ReturnObligation::TiedToReturn
     } else if analysis.tied_args_mask != 0 {
@@ -351,6 +361,8 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     };
     if sync_returns_guard {
         analysis.body_cause = DeferralCauseKind::SpinOrBlockingSync;
+    } else if tls_returns_non_sync_ref {
+        analysis.body_cause = DeferralCauseKind::TlsRoot;
     }
 
     let sync_region = compute_sync_critical_section(
@@ -362,10 +374,15 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         output_ty.is_unit() || matches!(output_ty.kind(), ty::Bool),
     );
     let mut self_contained_sync_section = false;
-    if sync_returns_guard || thread_id_returns_guard {
+    if sync_returns_guard || thread_id_returns_guard || tls_returns_non_sync_ref {
+        let cause = if tls_returns_non_sync_ref && !sync_returns_guard {
+            DeferralCauseKind::TlsRoot
+        } else {
+            DeferralCauseKind::SpinOrBlockingSync
+        };
         for bb in body.basic_blocks.indices() {
             analysis.term_deferred[bb] = true;
-            mark_local!(analysis, bb, DeferralCauseKind::SpinOrBlockingSync, body.span);
+            mark_local!(analysis, bb, cause, body.span);
         }
     } else {
         self_contained_sync_section = sync_region.self_contained_sync_section;
@@ -422,6 +439,8 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
             && return_obligation == ReturnObligation::TiedToReturn
         {
             DeferralCauseKind::ThreadIdentity
+        } else if tls_returns_non_sync_ref && return_obligation == ReturnObligation::TiedToReturn {
+            DeferralCauseKind::TlsRoot
         } else {
             analysis.causes.iter().flatten().next().copied().unwrap_or(analysis.body_cause)
         },
@@ -444,6 +463,11 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
             && ty_can_carry_unknown_raw(tcx, env, output_ty),
         stores_arg_to_upvar: analysis.stores_arg_to_upvar,
         unknown_raw_args_mask: analysis.unknown_raw_args_mask,
+        returns_tls_value: (analysis.has_tls_value_read
+            || analysis.has_thread_id
+            || analysis.has_thread_local_ref)
+            && return_obligation == ReturnObligation::None
+            && !super::solver::is_unit_or_unit_result(tcx, output_ty),
         is_section_protected_leaf: false,
     };
     if summary.return_obligation != ReturnObligation::None
@@ -1188,7 +1212,12 @@ fn transfer_assignment<'tcx>(
             raw_origin
         }
     };
-    let next_guard = state.rvalue_transfers_guard(tcx, env, body, rvalue);
+    let constructs_guard = matches!(
+        rvalue,
+        Rvalue::Aggregate(kind, _)
+            if matches!(&**kind, AggregateKind::Adt(did, ..) if !tcx.adt_def(*did).is_enum())
+    ) && !place_is_preempt_guard_free(tcx, env, body, dst, state);
+    let next_guard = constructs_guard || state.rvalue_transfers_guard(tcx, env, body, rvalue);
     if next_guard {
         changed |= state.guard_owned.insert(dst.local);
         if let Some(target) = state.mut_ref_target[dst.local] {
@@ -1547,6 +1576,9 @@ fn transfer_call<'tcx>(
             == Some(rustc_middle::middle::preempt::PreemptRootKind::ThreadId);
         if preempt_root_kind(tcx, did) == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
+            if !super::solver::is_unit_or_unit_result(tcx, destination_ty) {
+                analysis.has_tls_value_read = true;
+            }
             for arg in args.iter().skip(1) {
                 let arg_ty = arg.node.ty(&body.local_decls, tcx);
                 if !operand_is_preempt_value(tcx, env, body, &arg.node, state)
@@ -1783,6 +1815,9 @@ fn transfer_call<'tcx>(
                 analysis.sync_release_blocks.insert(bb);
                 analysis.call_sync_release_blocks.insert(bb);
             }
+        }
+        if summary.returns_tls_value {
+            analysis.has_tls_value_read = true;
         }
         if summary.exposes_arg_addr
             && args.iter().any(|arg| {
