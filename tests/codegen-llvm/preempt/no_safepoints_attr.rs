@@ -4,13 +4,15 @@
 #![crate_type = "lib"]
 
 #[no_mangle]
-pub unsafe fn raw_pointer_write(ptr: *mut u64, value: u64) {
+pub unsafe extern "C" fn raw_pointer_write(ptr: *mut u64, value: u64) {
     // CHECK-LABEL: define{{.*}} @raw_pointer_write(
     // CHECK-SAME: #[[RAW_ATTR:[0-9]+]]
     // CHECK-NOT: !pcsections
     // CHECK-NOT: !rust.preempt.safepoint
     // CHECK-NOT: section ".text.preempt_safe"
     // CHECK-NOT: section "__TEXT,__preempt_safe
+    // CHECK: fence syncscope("singlethread") seq_cst
+    // CHECK: asm sideeffect "", "~{memory}"()
     // CHECK: ret void{{$}}
     unsafe { ptr.write(value) }
 }

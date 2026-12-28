@@ -19,7 +19,7 @@ use crate::ptr;
 compile_error!("Using no_threads implementation on a target with threads");
 
 #[doc(hidden)]
-#[allow_internal_unstable(thread_local_internals, stmt_expr_attributes, preempt_uninstrumented)]
+#[allow_internal_unstable(thread_local_internals, stmt_expr_attributes, rustc_attrs)]
 #[allow_internal_unsafe]
 #[unstable(feature = "thread_local_internals", issue = "none")]
 #[rustc_macro_transparency = "semiopaque"]
@@ -30,7 +30,7 @@ pub macro thread_local_inner {
 
         // NOTE: Please update the shadowing test in `tests/thread.rs` if these types are renamed.
         unsafe {
-            $crate::thread::LocalKey::new(#[preempt_uninstrumented] |_| {
+            $crate::thread::LocalKey::new(#[rustc_preempt_runtime] |_| {
                 $(#[$align_attr])*
                 static __RUST_STD_INTERNAL_VAL: $crate::thread::local_impl::EagerStorage<$t> =
                     $crate::thread::local_impl::EagerStorage { value: __RUST_STD_INTERNAL_INIT };
@@ -49,7 +49,7 @@ pub macro thread_local_inner {
         fn __rust_std_internal_init_fn(_lifetime_elision: $crate::marker::PhantomData<&'static ()>) -> $t { $init }
 
         unsafe {
-            $crate::thread::LocalKey::new(#[preempt_uninstrumented] |__rust_std_internal_init| {
+            $crate::thread::LocalKey::new(#[rustc_preempt_runtime] |__rust_std_internal_init| {
                 $(#[$align_attr])*
                 static __RUST_STD_INTERNAL_VAL: $crate::thread::local_impl::LazyStorage<$t> = $crate::thread::local_impl::LazyStorage::new();
                 __RUST_STD_INTERNAL_VAL.get(__rust_std_internal_init, || __rust_std_internal_init_fn($crate::marker::PhantomData))

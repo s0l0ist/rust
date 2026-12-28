@@ -12,7 +12,7 @@ use crate::ty::{self, Ty, TyCtxt};
 /// Incremented whenever `PreemptSummary` layout or preemption incremental
 /// semantics change so local builds without a git commit hash cleanly
 /// invalidate stale `dep-graph.bin` caches when `-Zpreempt-mode` is enabled.
-pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 3;
+pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 7;
 
 pub fn instance_stable_key<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Fingerprint {
     tcx.with_stable_hashing_context(|mut hcx| {
@@ -123,6 +123,9 @@ pub struct PreemptSummary {
     pub exposes_arg_addr: bool,
     pub returns_arg_addr: bool,
     pub escapes_arg_to_global: bool,
+    pub returns_unknown_raw: bool,
+    pub stores_arg_to_upvar: bool,
+    pub unknown_raw_args_mask: u64,
 }
 
 impl PreemptSummary {
@@ -140,6 +143,9 @@ impl PreemptSummary {
             exposes_arg_addr: false,
             returns_arg_addr: false,
             escapes_arg_to_global: false,
+            returns_unknown_raw: false,
+            stores_arg_to_upvar: false,
+            unknown_raw_args_mask: 0,
         }
     }
 
@@ -269,6 +275,7 @@ pub fn compute_preempt_def_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
                         | sym::preempt_defer_poison
                         | sym::preempt_safepoint_poll
                         | sym::preempt_compiler_enter
+                        | sym::preempt_compiler_enter_fast
                         | sym::preempt_compiler_exit
                         | sym::preempt_compiler_poison
                         | sym::preempt_compiler_poll_point
@@ -363,7 +370,8 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
         let summary = tcx.preempt_mono_summary(target);
         let self_emitted_poison = summary.self_emits_poison(tcx, target.def_id());
         let required = summary.body_effect == BodyEffect::RequiresCallerDeferral
-            || (summary.return_obligation != ReturnObligation::None && !self_emitted_poison);
+            || (summary.return_obligation != ReturnObligation::None && !self_emitted_poison)
+            || summary.returns_unknown_raw;
         if !required || summary.is_runtime_internal || summary.is_boundary {
             return None;
         }
@@ -396,7 +404,8 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
         let ret_is_guard = output_ty.is_some_and(|ty| !ty.is_preempt_guard_free(tcx, env));
         let poison = (summary.return_obligation == ReturnObligation::Poison
             && !self_emitted_poison)
-            || (summary.return_obligation == ReturnObligation::TiedToReturn && !ret_is_guard);
+            || (summary.return_obligation == ReturnObligation::TiedToReturn && !ret_is_guard)
+            || summary.returns_unknown_raw;
         Some(ty::ReifyReason::PreemptIndirect {
             poison,
             track_caller: target.def.requires_caller_location(tcx),

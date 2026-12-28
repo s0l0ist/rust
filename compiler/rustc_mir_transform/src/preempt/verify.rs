@@ -29,7 +29,7 @@ impl BalanceState {
 
 #[derive(Clone, Copy)]
 struct RuntimeItems {
-    enters: [Option<rustc_hir::def_id::DefId>; 2],
+    enters: [Option<rustc_hir::def_id::DefId>; 3],
     exits: [Option<rustc_hir::def_id::DefId>; 2],
     poisons: [Option<rustc_hir::def_id::DefId>; 2],
     polls: [Option<rustc_hir::def_id::DefId>; 2],
@@ -41,6 +41,7 @@ impl RuntimeItems {
             enters: [
                 tcx.get_diagnostic_item(sym::preempt_defer_enter),
                 tcx.get_diagnostic_item(sym::preempt_compiler_enter),
+                tcx.get_diagnostic_item(sym::preempt_compiler_enter_fast),
             ],
             exits: [
                 tcx.get_diagnostic_item(sym::preempt_defer_exit),

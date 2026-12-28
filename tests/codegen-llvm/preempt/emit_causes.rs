@@ -20,6 +20,6 @@ pub unsafe fn preempt_emit_causes_test() {
     // DISABLED-NOT: preempt_causes
     // DISABLED-NOT: preempt_cause
     // DISABLED-LABEL: @preempt_emit_causes_test
-    // DISABLED: call void @{{.*}}compiler_enter{{.*}}(i32 {{(noundef )?}}7)
+    // DISABLED: call void @{{.*}}compiler_enter_fast{{.*}}()
     unsafe { preempt_emit_causes_foreign_call() }
 }

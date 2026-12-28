@@ -427,7 +427,7 @@ impl<T: 'static> LocalKey<T> {
     /// );
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn with<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -531,7 +531,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.get(), 123);
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn set(&'static self, value: T) {
         self.initialize_with(Cell::new(value), |value, cell| {
             if let Some(value) = value {
@@ -565,7 +565,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.get(), 1);
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn get(&'static self) -> T
     where
         T: Copy,
@@ -596,7 +596,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.take(), None);
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn take(&'static self) -> T
     where
         T: Default,
@@ -628,7 +628,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
     #[rustc_confusables("swap")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|cell| cell.replace(value))
     }
@@ -656,7 +656,7 @@ impl<T: 'static> LocalKey<Cell<T>> {
     /// assert_eq!(X.get(), 6);
     /// ```
     #[stable(feature = "local_key_cell_update", since = "1.99.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn update(&'static self, f: impl FnOnce(T) -> T)
     where
         T: Copy,
@@ -690,7 +690,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert!(v.is_empty()));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn with_borrow<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -724,7 +724,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert_eq!(*v, vec![1]));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn with_borrow_mut<F, R>(&'static self, f: F) -> R
     where
         F: FnOnce(&mut T) -> R,
@@ -761,7 +761,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert_eq!(*v, vec![1, 2, 3]));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn set(&'static self, value: T) {
         self.initialize_with(RefCell::new(value), |value, cell| {
             if let Some(value) = value {
@@ -803,7 +803,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// X.with_borrow(|v| assert!(v.is_empty()));
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn take(&'static self) -> T
     where
         T: Default,
@@ -836,7 +836,7 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     /// ```
     #[stable(feature = "local_key_cell_methods", since = "1.73.0")]
     #[rustc_confusables("swap")]
-    #[rustc_preempt_root(tls)]
+    #[cfg_attr(preempt_compiler, inline)]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|cell| cell.replace(value))
     }

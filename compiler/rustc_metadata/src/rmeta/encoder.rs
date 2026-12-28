@@ -1975,7 +1975,7 @@ impl<'tcx> EncodeContext<'tcx> {
                 );
                 if is_exported
                     && matches!(tcx.def_kind(local_def_id), DefKind::AssocFn | DefKind::Fn)
-                    && tcx.generics_of(local_def_id.to_def_id()).count() == 0
+                    && !tcx.generics_of(local_def_id.to_def_id()).requires_monomorphization(tcx)
                     && tcx.is_mir_available(local_def_id.to_def_id())
                 {
                     let instance = rustc_middle::ty::Instance::mono(tcx, local_def_id.to_def_id());

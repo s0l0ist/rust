@@ -9,7 +9,7 @@ use crate::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use crate::ptr::{self, NonNull};
 
 #[doc(hidden)]
-#[allow_internal_unstable(thread_local_internals, stmt_expr_attributes, preempt_uninstrumented)]
+#[allow_internal_unstable(thread_local_internals, stmt_expr_attributes, rustc_attrs)]
 #[allow_internal_unsafe]
 #[unstable(feature = "thread_local_internals", issue = "none")]
 #[rustc_macro_transparency = "semiopaque"]
@@ -31,7 +31,7 @@ pub macro thread_local_inner {
         // user provided type or type alias with a matching name. Please update the shadowing test
         // in `tests/thread.rs` if these types are renamed.
         unsafe {
-            $crate::thread::LocalKey::new(#[preempt_uninstrumented] |__rust_std_internal_init| {
+            $crate::thread::LocalKey::new(#[rustc_preempt_runtime] |__rust_std_internal_init| {
                 static __RUST_STD_INTERNAL_VAL: $crate::thread::local_impl::Storage<$t, {
                     $({
                         // Ensure that attributes have valid syntax

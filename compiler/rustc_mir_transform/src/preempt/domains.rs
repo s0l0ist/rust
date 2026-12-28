@@ -3,7 +3,7 @@ use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_trait_selection::infer::TyCtxtInferExt as _;
 use rustc_trait_selection::traits;
 use rustc_span::{Spanned, sym};
@@ -28,6 +28,7 @@ pub(crate) struct AbstractState {
     pub(crate) arg_derived: DenseBitSet<Local>,
     pub(crate) arg_dep_masks: IndexVec<Local, u64>,
     pub(crate) global_static_locals: DenseBitSet<Local>,
+    pub(crate) global_mut_static_locals: DenseBitSet<Local>,
     pub(crate) mut_ref_target: IndexVec<Local, Option<Local>>,
     pub(crate) closure_upvars: IndexVec<Local, Vec<Local>>,
 }
@@ -36,9 +37,15 @@ impl AbstractState {
     pub(crate) fn new<'tcx>(
         tcx: TyCtxt<'tcx>,
         env: TypingEnv<'tcx>,
+        instance: Instance<'tcx>,
         body: &Body<'tcx>,
     ) -> Self {
         let local_count = body.local_decls.len();
+        let instance_ty = instance.ty(tcx, env);
+        let is_rustic_abi = match instance_ty.kind() {
+            ty::FnDef(..) | ty::FnPtr(..) => instance_ty.fn_sig_abi(tcx).is_rustic_abi(),
+            _ => true,
+        };
         let mut state = Self {
             ptr_origin: IndexVec::from_elem_n(PointerOrigin::SafePrivate, local_count),
             local_guard_free: DenseBitSet::new_empty(local_count),
@@ -52,6 +59,7 @@ impl AbstractState {
             arg_derived: DenseBitSet::new_empty(local_count),
             arg_dep_masks: IndexVec::from_elem_n(0u64, local_count),
             global_static_locals: DenseBitSet::new_empty(local_count),
+            global_mut_static_locals: DenseBitSet::new_empty(local_count),
             mut_ref_target: IndexVec::from_elem_n(None, local_count),
             closure_upvars: IndexVec::from_elem_n(Vec::new(), local_count),
         };
@@ -66,20 +74,24 @@ impl AbstractState {
             if decl.ty.needs_drop(tcx, env) {
                 state.local_needs_drop.insert(local);
             }
-            if matches!(
-                &decl.local_info,
-                ClearCrossCrate::Set(info)
-                    if matches!(**info, LocalInfo::StaticRef { is_thread_local: false, .. })
-            ) {
-                state.global_static_locals.insert(local);
+            if let ClearCrossCrate::Set(info) = &decl.local_info
+                && let LocalInfo::StaticRef { def_id, is_thread_local } = **info
+            {
+                if is_thread_local {
+                    state.ptr_origin[local] = PointerOrigin::Tls;
+                } else {
+                    state.global_static_locals.insert(local);
+                    if tcx.is_mutable_static(def_id) {
+                        state.global_mut_static_locals.insert(local);
+                        state.ptr_origin[local] = PointerOrigin::UnknownRaw;
+                    }
+                }
             }
         }
 
         for (idx, local) in body.args_iter().enumerate() {
             let ty = body.local_decls[local].ty;
-            state.ptr_origin[local] = if matches!(ty.kind(), ty::RawPtr(..))
-                || !state.local_preempt_value.contains(local)
-            {
+            state.ptr_origin[local] = if !is_rustic_abi && matches!(ty.kind(), ty::RawPtr(..)) {
                 PointerOrigin::UnknownRaw
             } else {
                 PointerOrigin::SafePrivate
@@ -161,7 +173,20 @@ impl AbstractState {
         self.ptr_origin[place.local]
     }
 
-    pub(crate) fn operand_origin(&self, op: &Operand<'_>) -> PointerOrigin {
+    pub(crate) fn operand_origin<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        env: TypingEnv<'tcx>,
+        op: &Operand<'tcx>,
+    ) -> PointerOrigin {
+        if let Operand::Constant(constant) = op {
+            if constant_is_mutable_global_static(tcx, env, constant) {
+                return PointerOrigin::UnknownRaw;
+            }
+            if constant_is_thread_local_static(tcx, env, constant) {
+                return PointerOrigin::Tls;
+            }
+        }
         op.place().map_or(PointerOrigin::SafePrivate, |place| self.place_origin(place))
     }
 
@@ -185,38 +210,8 @@ impl AbstractState {
         body: &Body<'tcx>,
         op: &Operand<'tcx>,
     ) -> bool {
-        self.operand_origin(op) == PointerOrigin::Tls
+        self.operand_origin(tcx, env, op) == PointerOrigin::Tls
             || self.operand_has_guard(tcx, env, body, op)
-    }
-
-    fn place_is_preempt_value<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        env: TypingEnv<'tcx>,
-        body: &Body<'tcx>,
-        place: Place<'tcx>,
-    ) -> bool {
-        if place.projection.is_empty() {
-            self.local_is_preempt_value(place.local)
-        } else {
-            place.ty(body, tcx).ty.is_preempt_value(tcx, env)
-        }
-    }
-
-    fn operand_is_preempt_value<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        env: TypingEnv<'tcx>,
-        body: &Body<'tcx>,
-        operand: &Operand<'tcx>,
-    ) -> bool {
-        if let Some(place) = operand.place()
-            && place.projection.is_empty()
-        {
-            self.local_is_preempt_value(place.local)
-        } else {
-            operand.ty(&body.local_decls, tcx).is_preempt_value(tcx, env)
-        }
     }
 
     pub(crate) fn rvalue_origin<'tcx>(
@@ -227,48 +222,56 @@ impl AbstractState {
         value: &Rvalue<'tcx>,
     ) -> PointerOrigin {
         match value {
-            Rvalue::Use(operand, _) => self.operand_origin(operand),
-            Rvalue::Cast(kind, operand, _) => match kind {
+            Rvalue::Use(operand, _) => self.operand_origin(tcx, env, operand),
+            Rvalue::Cast(kind, operand, dst) => match kind {
                 CastKind::PointerCoercion(..)
                 | CastKind::PtrToPtr
                 | CastKind::PointerExposeProvenance
                 | CastKind::FnPtrToPtr
-                | CastKind::BoxDerefTransmute => self.operand_origin(operand),
+                | CastKind::BoxDerefTransmute => self.operand_origin(tcx, env, operand),
                 CastKind::Transmute => {
-                    let origin = self.operand_origin(operand);
+                    let origin = self.operand_origin(tcx, env, operand);
                     let src = operand.ty(&body.local_decls, tcx);
-                    let dst = value.ty(body, tcx);
-                    let safe_value_transmute =
-                        self.operand_is_preempt_value(tcx, env, body, operand)
-                            && dst.is_preempt_value(tcx, env);
-                    let safe_ptr_transmute = ptr_like_pointee(tcx, src, 0).is_some()
-                        && ptr_like_pointee(tcx, dst, 0).is_some_and(|dst_pointee| {
-                            dst_pointee.is_preempt_value(tcx, env)
-                                && dst_pointee.is_preempt_guard_free(tcx, env)
-                        });
-                    if safe_value_transmute || safe_ptr_transmute {
-                        origin
-                    } else {
+                    let src_is_pointer_like = ptr_like_pointee(tcx, src, 0).is_some()
+                        || matches!(src.kind(), ty::FnPtr(..));
+                    if ty_contains_fn_ptr(*dst) && !src_is_pointer_like {
                         origin.max(PointerOrigin::UnknownRaw)
+                    } else {
+                        origin
                     }
                 }
-                CastKind::PointerWithExposedProvenance => self
-                    .operand_origin(operand)
-                    .max(PointerOrigin::UnknownRaw),
+                CastKind::PointerWithExposedProvenance => {
+                    let small_integer = matches!(
+                        operand,
+                        Operand::Constant(constant)
+                            if matches!(
+                                constant.const_,
+                                Const::Val(
+                                    ConstValue::Scalar(interpret::Scalar::Int(int)),
+                                    _
+                                ) if int.to_bits_unchecked() <= 4096
+                            )
+                    );
+                    if small_integer && !ty_contains_fn_ptr(*dst) {
+                        self.operand_origin(tcx, env, operand)
+                    } else {
+                        self.operand_origin(tcx, env, operand).max(PointerOrigin::UnknownRaw)
+                    }
+                }
                 _ => PointerOrigin::SafePrivate,
             },
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
                 let base = self.place_origin(*place);
-                let has_deref =
-                    place.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref));
-                if base == PointerOrigin::Tls
-                    || (has_deref && base >= PointerOrigin::UnknownRaw)
+                if base >= PointerOrigin::UnknownRaw {
+                    return base;
+                }
+                if matches!(value, Rvalue::RawPtr(..))
+                    && self.global_static_locals.contains(place.local)
+                    && !place.ty(body, tcx).ty.peel_refs().is_freeze(tcx, env)
                 {
-                    base
-                } else if self.place_is_preempt_value(tcx, env, body, *place) {
-                    PointerOrigin::SafePrivate
-                } else {
                     PointerOrigin::UnknownRaw
+                } else {
+                    PointerOrigin::SafePrivate
                 }
             }
             Rvalue::Reborrow(_, _, place) | Rvalue::CopyForDeref(place) => {
@@ -276,15 +279,15 @@ impl AbstractState {
             }
             Rvalue::ThreadLocalRef(_) => PointerOrigin::Tls,
             Rvalue::Repeat(operand, _) | Rvalue::WrapUnsafeBinder(operand, _) => {
-                self.operand_origin(operand)
+                self.operand_origin(tcx, env, operand)
             }
             Rvalue::Aggregate(_, operands) => operands.iter().fold(
                 PointerOrigin::SafePrivate,
-                |origin, operand| origin.max(self.operand_origin(operand)),
+                |origin, operand| origin.max(self.operand_origin(tcx, env, operand)),
             ),
             Rvalue::BinaryOp(_, operands) => self
-                .operand_origin(&operands.0)
-                .max(self.operand_origin(&operands.1)),
+                .operand_origin(tcx, env, &operands.0)
+                .max(self.operand_origin(tcx, env, &operands.1)),
             _ => PointerOrigin::SafePrivate,
         }
     }
@@ -313,22 +316,90 @@ impl AbstractState {
         }
     }
 
-    pub(crate) fn rvalue_has_unsafe_deref<'tcx>(
+    pub(crate) fn place_has_raw_deref<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        place: Place<'tcx>,
+    ) -> bool {
+        place.projection.iter().enumerate().any(|(index, elem)| {
+            matches!(elem, ProjectionElem::Deref)
+                && matches!(
+                    Place::ty_from(place.local, &place.projection[..index], &body.local_decls, tcx)
+                        .ty.kind(),
+                    ty::RawPtr(..)
+                )
+        })
+    }
+
+    pub(crate) fn rvalue_has_raw_deref<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        value: &Rvalue<'tcx>,
+    ) -> bool {
+        struct DerefScan<'a, 'tcx> {
+            tcx: TyCtxt<'tcx>,
+            body: &'a Body<'tcx>,
+            skip_last_deref: bool,
+            raw_deref: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for DerefScan<'_, 'tcx> {
+            fn visit_place(
+                &mut self,
+                place: &Place<'tcx>,
+                context: PlaceContext,
+                location: Location,
+            ) {
+                let last_deref = if self.skip_last_deref {
+                    place.projection.iter().rposition(|elem| matches!(elem, ProjectionElem::Deref))
+                } else {
+                    None
+                };
+                for (index, elem) in place.projection.iter().enumerate() {
+                    if !matches!(elem, ProjectionElem::Deref) {
+                        continue;
+                    }
+                    if last_deref == Some(index) {
+                        continue;
+                    }
+                    if matches!(
+                        Place::ty_from(
+                            place.local,
+                            &place.projection[..index],
+                            &self.body.local_decls,
+                            self.tcx,
+                        )
+                        .ty
+                        .kind(),
+                        ty::RawPtr(..)
+                    ) {
+                        self.raw_deref = true;
+                    }
+                }
+                self.super_place(place, context, location);
+            }
+        }
+
+        let mut scan = DerefScan {
+            tcx,
+            body,
+            skip_last_deref: matches!(value, Rvalue::RawPtr(..)),
+            raw_deref: false,
+        };
+        scan.visit_rvalue(value, Location { block: START_BLOCK, statement_index: 0 });
+        scan.raw_deref
+    }
+
+    pub(crate) fn rvalue_has_tainted_deref<'tcx>(
         &self,
         _body: &Body<'tcx>,
         value: &Rvalue<'tcx>,
     ) -> bool {
-        if let Rvalue::RawPtr(_, place) = value {
-            let deref_count =
-                place.projection.iter().filter(|elem| matches!(elem, ProjectionElem::Deref)).count();
-            if deref_count <= 1 {
-                return false;
-            }
-        }
-
         struct DerefScan<'a> {
             state: &'a AbstractState,
-            unsafe_deref: bool,
+            skip_last_deref: bool,
+            tainted_deref: bool,
         }
         impl<'tcx> Visitor<'tcx> for DerefScan<'_> {
             fn visit_place(
@@ -337,19 +408,35 @@ impl AbstractState {
                 context: PlaceContext,
                 location: Location,
             ) {
-                if place.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref))
-                    && (self.state.ptr_origin[place.local] >= PointerOrigin::UnknownRaw
-                        || self.state.guard_owned.contains(place.local))
-                {
-                    self.unsafe_deref = true;
+                let last_deref = if self.skip_last_deref {
+                    place.projection.iter().rposition(|elem| matches!(elem, ProjectionElem::Deref))
+                } else {
+                    None
+                };
+                for (index, elem) in place.projection.iter().enumerate() {
+                    if !matches!(elem, ProjectionElem::Deref) {
+                        continue;
+                    }
+                    if last_deref == Some(index) {
+                        continue;
+                    }
+                    if self.state.ptr_origin[place.local] >= PointerOrigin::UnknownRaw
+                        || self.state.guard_owned.contains(place.local)
+                    {
+                        self.tainted_deref = true;
+                    }
                 }
                 self.super_place(place, context, location);
             }
         }
 
-        let mut scan = DerefScan { state: self, unsafe_deref: false };
+        let mut scan = DerefScan {
+            state: self,
+            skip_last_deref: matches!(value, Rvalue::RawPtr(..)),
+            tainted_deref: false,
+        };
         scan.visit_rvalue(value, Location { block: START_BLOCK, statement_index: 0 });
-        scan.unsafe_deref
+        scan.tainted_deref
     }
 
     pub(crate) fn taint_target_with_guard(&mut self, local: Local) -> bool {
@@ -397,7 +484,8 @@ pub(crate) fn ty_owns_dyn<'tcx>(
             return false;
         }
         match cur.kind() {
-            ty::Dynamic(..) => return true,
+            ty::Dynamic(..) if !ty_is_send(tcx, env, cur) => return true,
+            ty::Dynamic(..) => {}
             ty::Ref(..) | ty::RawPtr(..) => {}
             ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
             ty::Tuple(elems) => pending.extend(elems.iter()),
@@ -445,6 +533,55 @@ pub(crate) fn ty_contains_fn_ptr<'tcx>(ty: Ty<'tcx>) -> bool {
             | ty::Array(inner, _) => pending.push(inner),
             ty::Tuple(elems) => pending.extend(elems.iter()),
             ty::Adt(_, args) => pending.extend(args.types()),
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn ty_contains_ptr_or_ref<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = FxHashSet::default();
+    let mut steps = 0usize;
+    while let Some(cur) = pending.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        steps += 1;
+        if steps > 128 {
+            return true;
+        }
+        match cur.kind() {
+            ty::RawPtr(..) | ty::Ref(..) | ty::Dynamic(..) | ty::FnPtr(..) => return true,
+            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
+            ty::Tuple(elems) => pending.extend(elems.iter()),
+            ty::Closure(_, args) | ty::Coroutine(_, args) | ty::CoroutineClosure(_, args) => {
+                pending.extend(args.types());
+            }
+            ty::Adt(adt, args) => {
+                if adt.is_phantom_data() {
+                    continue;
+                }
+                if adt.is_box()
+                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
+                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
+                    || tcx.is_diagnostic_item(sym::Vec, adt.did())
+                    || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull)
+                {
+                    return true;
+                }
+                for field in adt.all_fields() {
+                    if let Ok(field_ty) =
+                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
+                    {
+                        pending.push(field_ty);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -830,14 +967,65 @@ pub(crate) fn operand_is_global_static<'tcx>(
 ) -> bool {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => global_static_locals.contains(place.local),
-        Operand::Constant(constant) => match constant.const_ {
-            Const::Val(ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)), _) => matches!(
-                tcx.global_alloc(ptr.provenance.alloc_id()),
-                interpret::GlobalAlloc::Static(def_id) if !tcx.is_thread_local_static(def_id)
-            ),
-            _ => false,
-        },
+        Operand::Constant(constant) => constant_global_static_def_id(tcx, constant)
+            .is_some_and(|def_id| !tcx.is_thread_local_static(def_id)),
         Operand::RuntimeChecks(_) => false,
+    }
+}
+
+fn constant_global_static_def_id<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> Option<rustc_hir::def_id::DefId> {
+    let Const::Val(ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)), _) = constant.const_ else {
+        return None;
+    };
+    match tcx.global_alloc(ptr.provenance.alloc_id()) {
+        interpret::GlobalAlloc::Static(def_id) => Some(def_id),
+        _ => None,
+    }
+}
+
+pub(crate) fn constant_is_mutable_global_static<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    _env: TypingEnv<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> bool {
+    constant_global_static_def_id(tcx, constant)
+        .is_some_and(|def_id| !tcx.is_thread_local_static(def_id) && tcx.is_mutable_static(def_id))
+}
+
+pub(crate) fn constant_is_thread_local_static<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    _env: TypingEnv<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> bool {
+    constant_global_static_def_id(tcx, constant)
+        .is_some_and(|def_id| tcx.is_thread_local_static(def_id))
+}
+
+pub(crate) fn rvalue_is_mutable_global_static<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    rvalue: &Rvalue<'tcx>,
+    global_mut_static_locals: &DenseBitSet<Local>,
+) -> bool {
+    let operand_is_mutable_static = |operand: &Operand<'tcx>| match operand {
+        Operand::Copy(place) | Operand::Move(place) => {
+            global_mut_static_locals.contains(place.local)
+        }
+        Operand::Constant(constant) => constant_is_mutable_global_static(tcx, env, constant),
+        Operand::RuntimeChecks(_) => false,
+    };
+    match rvalue {
+        Rvalue::Use(operand, _) | Rvalue::Cast(_, operand, _) => {
+            operand_is_mutable_static(operand)
+        }
+        Rvalue::Ref(_, _, place)
+        | Rvalue::RawPtr(_, place)
+        | Rvalue::Reborrow(_, _, place)
+        | Rvalue::CopyForDeref(place) => global_mut_static_locals.contains(place.local),
+        _ => false,
     }
 }
 
@@ -872,7 +1060,10 @@ pub(crate) fn def_id_is_provenance_preserving<'tcx>(
     let Some(name) = tcx.opt_item_name(def_id) else { return false };
     let private_args = args
         .iter()
-        .all(|arg| state.operand_origin(&arg.node) == PointerOrigin::SafePrivate);
+        .all(|arg| {
+            state.operand_origin(tcx, TypingEnv::fully_monomorphized(), &arg.node)
+                == PointerOrigin::SafePrivate
+        });
     let pointer_method = matches!(
         name.as_str(),
         "as_ptr"

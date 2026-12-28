@@ -10,11 +10,11 @@ use rustc_middle::middle::preempt::{
 };
 use rustc_middle::mono::MonoItem;
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use std::ops::Deref;
 
 use super::compose::{CallbackBoundaryKind, boundary_callback_arg_mask, compose_callback_into_boundary};
-use super::domains::ty_is_send;
+use super::domains::{ptr_like_pointee, ty_contains_fn_ptr, ty_contains_ptr_or_ref, ty_is_send};
 use super::sync_locks::{atomic_intrinsic_ordering_flags, is_atomic_rmw};
 
 #[derive(Default)]
@@ -82,7 +82,10 @@ impl<'tcx> Solver<'tcx> {
                         && instance_only_references_stdlib(self.tcx, instance))
                     || (instance.def_id().krate != root.def_id().krate
                         && instance.def_id().krate != LOCAL_CRATE
-                        && instance.args.is_empty())
+                        && !self
+                            .tcx
+                            .generics_of(instance.def_id())
+                            .requires_monomorphization(self.tcx))
                     || direct_callees.is_empty()
                     || (instance.def_id().krate != LOCAL_CRATE
                         && direct_callees.iter().all(|&sub| {
@@ -499,7 +502,7 @@ pub(crate) fn compute_preempt_export_summary<'tcx>(
     if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
         return PreemptSummary::preemptible();
     }
-    if tcx.generics_of(def_id).count() != 0 {
+    if tcx.generics_of(def_id).requires_monomorphization(tcx) {
         return PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata);
     }
     compute_preempt_mono_summary(tcx, Instance::mono(tcx, def_id))
@@ -620,8 +623,17 @@ fn instance_only_references_stdlib<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'
 fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<PreemptSummary> {
     match instance.def {
         ty::InstanceKind::Virtual(..) => return Some(PreemptSummary::preemptible()),
-        ty::InstanceKind::LlvmIntrinsic(..) => {
-            return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
+        ty::InstanceKind::Shim(ty::ShimKind::ClosureOnce { closure, .. })
+            if is_preempt_runtime_attr(tcx, closure) =>
+        {
+            return Some(PreemptSummary::runtime_internal());
+        }
+        ty::InstanceKind::LlvmIntrinsic(def_id) => {
+            return Some(if is_pure_llvm_intrinsic(tcx, def_id, instance) {
+                PreemptSummary::preemptible()
+            } else {
+                PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv)
+            });
         }
         _ => {}
     }
@@ -655,7 +667,23 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
         return Some(summary);
     }
     if tcx.is_foreign_item(def_id) {
-        return Some(PreemptSummary::requires_caller(DeferralCauseKind::ForeignFunctionCall));
+        let mut summary = PreemptSummary::requires_caller(DeferralCauseKind::ForeignFunctionCall);
+        let flags = tcx.codegen_fn_attrs(def_id).flags;
+        let is_rust_allocator = flags.intersects(
+            CodegenFnAttrFlags::ALLOCATOR
+                | CodegenFnAttrFlags::ALLOCATOR_ZEROED
+                | CodegenFnAttrFlags::REALLOCATOR,
+        );
+        if !is_rust_allocator && matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+            let env = TypingEnv::fully_monomorphized();
+            let ret_ty = tcx
+                .instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx))
+                .output();
+            if !ret_ty.is_preempt_value(tcx, env) || ty_contains_fn_ptr(ret_ty) {
+                summary.returns_unknown_raw = true;
+            }
+        }
+        return Some(summary);
     }
     if rustc_middle::middle::preempt::has_preempt_uninstrumented_attr(tcx, def_id)
         && !rustc_middle::middle::preempt::is_preempt_uninstrumented_trampoline(tcx, def_id)
@@ -682,14 +710,16 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             .instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx))
             .output();
         let tls_key_is_freeze = matches!(root, rustc_middle::middle::preempt::PreemptRootKind::Tls)
+            && ret_ty.is_preempt_value(tcx, env)
+            && !is_unit_or_unit_result(tcx, ret_ty)
             && instance.args.types().next().is_some_and(|key_ty| {
-                key_ty.is_freeze(tcx, env)
-                    && key_ty.is_preempt_value(tcx, env)
-                    && !matches!(ret_ty.kind(), ty::Tuple(elems) if elems.is_empty())
+                key_ty.is_freeze(tcx, env) && key_ty.is_preempt_value(tcx, env)
             });
         if matches!(root, rustc_middle::middle::preempt::PreemptRootKind::Tls)
             && (!ret_ty.is_preempt_guard_free(tcx, env)
-                || (!ret_ty.is_preempt_value(tcx, env) && !ty_is_send(tcx, env, ret_ty))
+                || (!ret_ty.is_preempt_value(tcx, env)
+                    && !ty_is_send(tcx, env, ret_ty)
+                    && ty_contains_ptr_or_ref(tcx, env, ret_ty))
                 || tls_key_is_freeze)
             || matches!(root, rustc_middle::middle::preempt::PreemptRootKind::ThreadId)
                 && !ret_ty.is_preempt_guard_free(tcx, env)
@@ -723,8 +753,7 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             summary.has_sync_release = flags.release;
             return Some(summary);
         }
-        if is_known_safe_intrinsic(text)
-            || text == "catch_unwind"
+        if text == "catch_unwind"
             || text.starts_with("atomic_load")
             || text.starts_with("atomic_singlethreadfence")
         {
@@ -736,9 +765,6 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             summary.has_sync_release = flags.release;
             return Some(summary);
         }
-        if text.starts_with("volatile_") {
-            return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
-        }
         if matches!(text, "transmute" | "transmute_unchecked") {
             let mut types = instance.args.types();
             let Some(src) = types.next() else {
@@ -748,13 +774,20 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
                 return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
             };
             let env = TypingEnv::fully_monomorphized();
-            return Some(if src.is_preempt_value(tcx, env) && dst.is_preempt_value(tcx, env) {
+            let pointer_transmute = ptr_like_pointee(tcx, src, 0).is_some()
+                && ptr_like_pointee(tcx, dst, 0).is_some();
+            return Some(if (src.is_preempt_value(tcx, env) && dst.is_preempt_value(tcx, env))
+                || pointer_transmute
+            {
                 PreemptSummary::preemptible()
             } else {
                 PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv)
             });
         }
-        return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
+        if rustc_intrinsic_requires_caller(text) {
+            return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
+        }
+        return Some(PreemptSummary::preemptible());
     }
     if matches!(instance.def, ty::InstanceKind::Intrinsic(..)) {
         return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
@@ -800,43 +833,164 @@ fn callback_instances<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<
         .collect()
 }
 
-fn is_known_safe_intrinsic(name: &str) -> bool {
+fn is_unit_or_unit_result<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    match ty.kind() {
+        ty::Tuple(elems) => elems.is_empty(),
+        ty::Adt(adt, args) if tcx.is_diagnostic_item(rustc_span::sym::Result, adt.did()) => {
+            args.types().next().is_some_and(|ok_ty| {
+                matches!(ok_ty.kind(), ty::Tuple(elems) if elems.is_empty())
+            })
+        }
+        _ => false,
+    }
+}
+
+fn rustc_intrinsic_requires_caller(name: &str) -> bool {
+    is_atomic_rmw(name)
+        || name == "atomic_fence"
+        || name.starts_with("atomic_load")
+        || name.starts_with("atomic_store")
+        || name.starts_with("atomic_singlethreadfence")
+        || name == "catch_unwind"
+        || name.starts_with("preempt_")
+        || name.starts_with("volatile_")
+        || name.starts_with("unaligned_volatile_")
+        || name == "nontemporal_store"
+        || matches!(
+            name,
+            "abort"
+                | "abort_immediate"
+                | "breakpoint"
+                | "resumable_breakpoint"
+                | "const_allocate"
+                | "const_deallocate"
+                | "const_make_global"
+                | "abstract_allocator_child_alloc"
+                | "abstract_allocator_child_dealloc"
+                | "va_arg"
+                | "va_copy"
+                | "va_end"
+                | "return_address"
+                | "autodiff"
+                | "offload"
+                | "offload_get_num_devices"
+                | "copy"
+                | "copy_nonoverlapping"
+                | "write_bytes"
+                | "raw_eq"
+                | "compare_bytes"
+                | "typed_swap_nonoverlapping"
+                | "read_via_copy"
+                | "write_via_move"
+                | "simd_gather"
+                | "simd_scatter"
+                | "simd_masked_load"
+                | "simd_masked_store"
+        )
+}
+
+pub(crate) fn is_pure_llvm_intrinsic<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    instance: Instance<'tcx>,
+) -> bool {
+    let Some(link_name) = tcx.codegen_fn_attrs(def_id).symbol_name else { return false };
+    let link_name = link_name.as_str();
+    if !link_name.starts_with("llvm.") || llvm_intrinsic_has_effect(link_name) {
+        return false;
+    }
+    let env = TypingEnv::fully_monomorphized();
+    let sig = tcx.instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx));
+    let output = sig.output();
+    sig.inputs().iter().chain(std::iter::once(&output)).all(|ty| {
+        !matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..)) && ty.is_preempt_value(tcx, env)
+    })
+}
+
+pub(crate) fn def_id_is_pure_intrinsic(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
+    if let Some(intrinsic) = tcx.intrinsic(def_id) {
+        if let ty::Intrinsic::Rustc(name) = intrinsic.name {
+            return !rustc_intrinsic_requires_caller(name.as_str());
+        }
+    }
+    if !tcx.is_foreign_item(def_id) {
+        return false;
+    }
+    let Some(link_name) = tcx.codegen_fn_attrs(def_id).symbol_name else { return false };
+    let link_name = link_name.as_str();
+    if !link_name.starts_with("llvm.") || llvm_intrinsic_has_effect(link_name) {
+        return false;
+    }
+    let sig = tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip().skip_binder();
+    let output = sig.output();
+    sig.inputs()
+        .iter()
+        .chain(std::iter::once(&output))
+        .all(|ty| !matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..)))
+}
+
+pub(crate) fn is_pure_register_intrinsic<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    instance: Instance<'tcx>,
+) -> bool {
+    match instance.def {
+        ty::InstanceKind::LlvmIntrinsic(did) => is_pure_llvm_intrinsic(tcx, did, instance),
+        ty::InstanceKind::Intrinsic(did) if did == def_id => {
+            tcx.intrinsic(did).is_some_and(|intrinsic| {
+                matches!(intrinsic.name, ty::Intrinsic::Rustc(name)
+                    if name.as_str().starts_with("simd_")
+                        && !rustc_intrinsic_requires_caller(name.as_str()))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn llvm_intrinsic_has_effect(link_name: &str) -> bool {
     [
-        "size_of",
-        "align_of",
-        "arith_offset",
-        "ctpop",
-        "ctlz",
-        "cttz",
-        "bswap",
-        "bitreverse",
-        "saturating_",
-        "wrapping_",
-        "unchecked_",
-        "exact_div",
-        "rotate_",
-        "likely",
-        "unlikely",
-        "black_box",
+        "fence",
+        "atomic",
+        "ldxr",
+        "stxr",
+        "trap",
+        "debugtrap",
+        "eh.",
+        "stacksave",
+        "stackrestore",
+        "coro.",
+        "setcsr",
+        "ldmxcsr",
+        "stmxcsr",
+        "pause",
+        "yield",
+        "wfe",
+        "wfi",
+        "sev",
+        "hint",
+        "prefetch",
+        "clflush",
+        "va_",
+        "frameaddress",
+        "returnaddress",
+        "sponentry",
+        "thread.pointer",
+        "wasm.memory",
+        "xsave",
+        "xrstor",
+        "readcyclecounter",
+        ".ld",
+        ".st",
+        "load",
+        "store",
+        "gather",
+        "scatter",
+        "memcpy",
+        "memmove",
+        "memset",
         "assume",
-        "assert_",
-        "ub_checks",
-        "select_unpredictable",
-        "discriminant_value",
-        "type_id",
-        "type_name",
-        "forget",
-        "needs_drop",
-        "cold_path",
-        "const_eval_select",
-        "sqrt",
-        "floor",
-        "ceil",
-        "round",
-        "trunc",
-        "fabs",
-        "copysign",
+        "lifetime",
     ]
     .iter()
-    .any(|prefix| name.starts_with(prefix))
+    .any(|effect| link_name.contains(effect))
 }

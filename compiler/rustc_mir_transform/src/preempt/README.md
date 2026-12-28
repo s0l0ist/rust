@@ -79,7 +79,7 @@ Every preemption static and hook in `library/{core,alloc,std,panic_unwind,test}`
 Each OS thread owns a thread-local `DEFER_STATE` holding a packed atomic `depth: AtomicUsize` (low 63 bits store the saturating nesting count, top bit `POISON_BIT` latches indefinite poll-scoped deferral), a `pending: AtomicBool` flag set by the OS runtime when a preemption signal arrives while deferred, a `send_state` pointer for cross-thread `Send` deferral tokens, and `LAST_CAUSE` for optional cause attribution.
 
 - **Task poll isolation (`TaskDeferDomain`)** — Runtime poll boundaries enter `std::sync::preempt::enter_task_domain()`, which saves the outer `DEFER_STATE`, executes the task poll, and restores the outer state on exit so a poisoned task (`POISON_BIT`) stays non-preemptible for the rest of its own poll without leaking poison to subsequent tasks on the same worker thread.
-- **Out-of-line compiler helpers** — Under `cfg(preempt_compiler)`, `compiler_enter`, `compiler_exit`, `compiler_poison`, and `compiler_poll_point` carry `#[inline(never)]` and are exported directly from `libcore`, with `d == 0` cause recording moved into a `#[cold] #[inline(never)]` helper. Under `not(preempt_compiler)`, they compile to `#[inline(always)]` no-ops.
+- **Out-of-line compiler helpers** — Under `cfg(preempt_compiler)`, `compiler_enter_fast`, `compiler_enter`, `compiler_exit`, `compiler_poison`, and `compiler_poll_point` carry `#[inline(never)]` and are exported directly from `libcore`. The fast entry helper updates the current thread's `DEFER_STATE` depth with `Ordering::Relaxed`. Cause recording at `d == 0` uses a `#[cold] #[inline(never)]` helper. Under `not(preempt_compiler)`, they compile to `#[inline(always)]` no-ops.
 
 ## 6. Layer 3 — Concrete MIR Pipeline
 
@@ -90,7 +90,7 @@ Analysis and lowering run strictly on **post-monomorphization concrete MIR**, av
 | File | Responsibility |
 | --- | --- |
 | `mod.rs` | Registers query providers (`preempt_export_summary`, `preempt_mono_summary`, `preempt_direct_callees`, `preempt_ty_is_send`, `preempt_def_attrs`, `preempt_codegen_summaries`, `preempt_instrumented_mir`) |
-| `domains.rs` | Abstract domains (`PointerOrigin`, `AbstractState`), local type fact precomputation, cached `compute_preempt_ty_is_send`, raw-pointer/closure/dyn ownership helpers, and ZST constant-guard tracking |
+| `domains.rs` | Root-Driven Provenance abstract domains (`PointerOrigin`, `AbstractState`), local type fact precomputation, cached `compute_preempt_ty_is_send`, raw-pointer/closure/dyn ownership helpers, and ZST constant-guard tracking |
 | `compose.rs` | Pure summary algebra (`merge_return_obligation`, `compose_direct_call`, `compose_callback_into_boundary`, `boundary_callback_arg_mask`) and unit tests |
 | `sync_locks.rs` | Atomic RMW and constant-`Ordering` recognition across O0/O2, sync-guard return detection, and acquire-to-release critical-section region computation |
 | `solver.rs` | Cached direct-callee extraction (`preempt_direct_callees`), single-instance `preempt_mono_summary`, and crate-wide `O(N + E)` Tarjan SCC batch solver (`preempt_codegen_summaries`) with single-iteration solving for acyclic singleton SCCs and zero-copy borrowed MIR for non-generic items |
@@ -103,7 +103,7 @@ Analysis and lowering run strictly on **post-monomorphization concrete MIR**, av
 
 Every monomorphized `Instance` reduces to a compact `PreemptSummary` with three core fields.
 
-- **`BodyEffect`** — `Preemptible` (entire body safe for `__preempt_safe`), `SelfContainedDeferred` (body brackets its own hazardous blocks and returns at entry depth), or `RequiresCallerDeferral` (opaque FFI, naked fn, `#[preempt_uninstrumented]`, or missing metadata requiring caller-side deferral).
+- **`BodyEffect`** — `Preemptible` (entire body safe for `__preempt_safe`), `SelfContainedDeferred` (body brackets its own hazardous blocks and returns at entry depth), or `RequiresCallerDeferral` (opaque FFI, naked fn, `#[preempt_uninstrumented]`, or missing metadata requiring caller-side deferral). Root-Driven Provenance starts Rust-ABI raw pointer arguments as `SafePrivate` and extern ABI raw pointer arguments as `UnknownRaw`.
 - **`ReturnObligation`** — `None`, `TiedToArgs(u64)` (writes a guard or TLS handle into caller-supplied `&mut`/closure upvar arguments), `TiedToReturn` (returns a guard or TLS-derived handle whose lifetime defers the caller), or `Poison` (indefinite poll-scoped deferral via `mem::forget`, drop suppression of a guard, or TLS-to-global / pointer-to-integer escape).
 - **`self_emits_poison`** — Distinguishes self-instrumented callees that already emit `preempt_defer_poison()` dynamically on their originating cold branch (so callers do not eagerly defer or pre-poison hot paths like `stacker::maybe_grow`) from uninstrumented or foreign callees that require caller-side poisoning.
 
@@ -112,7 +112,9 @@ Every monomorphized `Instance` reduces to a compact `PreemptSummary` with three 
 Concrete MIR inference handles unmodified crates directly from primitive operations.
 
 - **Locks and once primitives (`parking_lot`, `lock_api`, `spin`, `once_cell`)** — `sync_locks.rs` identifies atomic acquire RMW/CAS loops and `PreemptRootKind::SyncWait` operations, tracks acquire-to-release critical sections inside self-contained lock bodies, and marks `!PreemptValue + needs_drop` guard return types as `TiedToReturn` so callers stay deferred across the guard's live range.
-- **Thread-local caches and epoch reclamation (`foldhash`, `rand`, `crossbeam-epoch`, `regex`)** — `PointerOrigin` (`SafePrivate < UnknownRaw < Tls`) tracks TLS roots and thread-identity comparisons (`ThreadId`), deferring across TLS-derived pointer/cell lifetimes while keeping task-private `Cell`/`RefCell`/`Rc` and private slice/iterator kernels at depth `0`.
+- **Root-Driven Provenance** — `PointerOrigin` (`SafePrivate < UnknownRaw < Tls`) propagates from TLS, global mutable state, and FFI roots through pointer and cell lifetimes. Rust-ABI raw pointer arguments begin as `SafePrivate` because Rust callers defer around those roots. Bare raw pointers at extern ABI entry points begin as `UnknownRaw`.
+- **Effect-Based Intrinsic Classification** — Pure `#[rustc_intrinsic]` instances and pure register `LlvmIntrinsic` operations retain their effects as preemptible. Intrinsics with memory, synchronization, or other hazardous effects remain deferred.
+- **Thread-local caches and epoch reclamation (`foldhash`, `rand`, `crossbeam-epoch`, `regex`)** — Provenance tracks TLS roots and thread-identity comparisons (`ThreadId`), deferring across TLS-derived pointer and cell lifetimes. Task-private `Cell`/`RefCell`/`Rc` and private slice/iterator kernels remain at depth `0`.
 - **Raw-pointer writes and drop suppression** — `analysis.rs` tracks `mut_ref_target` aliases across mutable raw pointer copies/casts (covering `Box::new`'s `write_via_move` lowering) and ZST guards folded into `Operand::Constant` by MIR `ConstProp`. `ManuallyDrop` and `mem::forget` poison when suppressing drop on a `needs_drop` guard-bearing value or when given a `PointerOrigin::Tls` handle, while letting `!needs_drop` borrows like `MaybeUninit::new(&mut dyn FnMut())` in `psm::on_stack` stay unpoisoned.
 - **Indirect calls (`PreemptIndirect` shims)** — `wrap_indirect_preempt_instance` in `compiler/rustc_middle/src/middle/preempt.rs` and `compiler/rustc_monomorphize/src/collector.rs` wraps function pointers, vtable methods, and reified closures that require caller deferral or return untracked obligations in a compiler-generated shim so indirect callers stay sound without knowing the callee statically.
 
@@ -125,7 +127,8 @@ Preemption instrumentation is structured to stay within ~1.1×–1.4× of `-Zpre
 - **Region coalescing and compact IR** — `lower.rs` absorbs non-loop, non-call bridge blocks between deferred blocks, omits `active: bool` state whenever cleanup roots have uniform deferral state, and skips cloning/analyzing loop-free `Preemptible` functions. Out-of-line `compiler_{enter,exit,poison,poll_point}` helpers and single inner barriers keep PreLink and ThinLTO bitcode compact.
 - **Caller-scoped MIR inlining gate (`compiler/rustc_mir_transform/src/inline.rs`)** — Blocks MIR inlining of callees with direct hazards (FFI, `InlineAsm`, `PreemptRootKind`) only into hazard-free callers, preserving `__preempt_safe` placement for callers like `stacker::maybe_grow` without inflating function counts in already-deferred callers.
 - **Reachability-filtered `.rmeta` exports (`compiler/rustc_metadata/src/rmeta/encoder.rs`)** — Encodes `preempt_export_summary` only for items reachable by downstream crates (`reachable_set`).
-- **Incremental schema versioning (`compiler/rustc_incremental/src/persist/file_format.rs`)** — Appends `/preempt-v{PREEMPT_SUMMARY_SCHEMA_VERSION}` (currently `v3`) to `dep-graph.bin` headers when `-Zpreempt-mode` is enabled so query or summary schema updates auto-invalidate stale caches cleanly.
+- **Incremental schema versioning (`compiler/rustc_incremental/src/persist/file_format.rs`)** — Appends `/preempt-v{PREEMPT_SUMMARY_SCHEMA_VERSION}` (currently `v7`) to `dep-graph.bin` headers when `-Zpreempt-mode` is enabled so query or summary schema updates auto-invalidate stale caches cleanly.
+- Lifetime-generic `.rmeta` summaries are exported; `stores_arg_to_upvar` is tracked separately from `unknown_raw_args_mask`, and lock-guard returns require an unreleased acquire reaching a return.
 
 ## 7. Layer 4 — LLVM Safepoints and Runtime ABI
 

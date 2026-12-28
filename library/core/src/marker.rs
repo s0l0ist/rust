@@ -979,8 +979,8 @@ marker_impls! {
         {T: PointeeSized} PhantomData<T>,
         {T: PointeeSized} *const T,
         {T: PointeeSized} *mut T,
-        {T: PointeeSized + PreemptGuardFree} &T,
-        {T: PointeeSized + PreemptGuardFree} &mut T,
+        {T: PointeeSized} &T,
+        {T: PointeeSized} &mut T,
         {T: PointeeSized} pattern_type!(*const T is !null),
         {T: PointeeSized} pattern_type!(*mut T is !null),
 }

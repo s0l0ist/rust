@@ -49,6 +49,8 @@ fn call_self_contained_bump_for_diagnostics() -> u64 {
 fn main() {
     let mut values = [1, 2, 3, 4];
     assert_eq!(depth(), 0);
+    assert_eq!(upstream::lifetime_generic_sum(&values), 10);
+    assert_eq!(depth(), 0);
     assert_eq!(upstream::priv_compute_loop(&mut values), 20);
     assert_eq!(values, [2, 4, 6, 8]);
     assert_eq!(depth(), 0);

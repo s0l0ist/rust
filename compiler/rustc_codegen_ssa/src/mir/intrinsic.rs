@@ -666,15 +666,15 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
                     && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
                 {
-                    let mut cause = args[0].immediate();
                     if bx.tcx().sess.opts.unstable_opts.preempt_emit_causes {
-                        cause = bx.register_preempt_cause_site(span, self.instance, cause);
+                        let cause =
+                            bx.register_preempt_cause_site(span, self.instance, args[0].immediate());
+                        self.call_preempt_helper(bx, sym::preempt_compiler_enter, &[cause], bb);
+                    } else {
+                        self.call_preempt_helper(bx, sym::preempt_compiler_enter_fast, &[], bb);
                     }
-                    self.call_preempt_helper(bx, sym::preempt_compiler_enter, &[cause], bb);
-                    {
-                        let funclet = self.funclet_for_bb(bb);
-                        bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Enter), funclet);
-                    }
+                    let funclet = self.funclet_for_bb(bb);
+                    bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Enter), funclet);
                 }
                 OperandValue::ZeroSized
             }

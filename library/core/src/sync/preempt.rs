@@ -343,10 +343,19 @@ mod imp {
         let d = DEFER_STATE.depth.load(Ordering::Relaxed);
         let count = d & super::DEPTH_MASK;
         let next = (d & super::POISON_BIT) | count.saturating_add(1).min(super::DEPTH_MASK);
-        DEFER_STATE.depth.store(next, Ordering::Release);
+        DEFER_STATE.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
         let explicit = EXPLICIT_DEPTH.load(Ordering::Relaxed);
-        EXPLICIT_DEPTH.store(explicit.saturating_add(1), Ordering::Release);
+        EXPLICIT_DEPTH.store(explicit.saturating_add(1), Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn enter_fast() {
+        let d = DEFER_STATE.depth.load(Ordering::Relaxed);
+        let count = d & super::DEPTH_MASK;
+        let next = (d & super::POISON_BIT) | count.saturating_add(1).min(super::DEPTH_MASK);
+        DEFER_STATE.depth.store(next, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
     }
 
     #[cold]
@@ -369,7 +378,7 @@ mod imp {
         let d = DEFER_STATE.depth.load(Ordering::Relaxed);
         let count = d & super::DEPTH_MASK;
         let next = (d & super::POISON_BIT) | count.saturating_add(1).min(super::DEPTH_MASK);
-        DEFER_STATE.depth.store(next, Ordering::Release);
+        DEFER_STATE.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
         if d == 0 {
             record_enter_cause(cause_id);
@@ -380,7 +389,7 @@ mod imp {
     pub(super) fn exit() {
         compiler_fence(Ordering::SeqCst);
         let explicit = EXPLICIT_DEPTH.load(Ordering::Relaxed);
-        EXPLICIT_DEPTH.store(explicit.saturating_sub(1), Ordering::Release);
+        EXPLICIT_DEPTH.store(explicit.saturating_sub(1), Ordering::Relaxed);
         compiler_exit();
     }
 
@@ -393,9 +402,9 @@ mod imp {
             return;
         }
         let next = (d & super::POISON_BIT) | count.saturating_sub(1);
-        DEFER_STATE.depth.store(next, Ordering::Release);
+        DEFER_STATE.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
-        if next == 0 && DEFER_STATE.pending.load(Ordering::Acquire) {
+        if next == 0 && DEFER_STATE.pending.load(Ordering::Relaxed) {
             exit_slow();
         }
     }
@@ -406,6 +415,7 @@ mod imp {
         unsafe extern "C" {
             safe fn __rust_preempt_defer_exit_slow();
         }
+        crate::sync::atomic::fence(Ordering::Acquire);
         __rust_preempt_defer_exit_slow();
     }
 
@@ -501,7 +511,7 @@ mod imp {
     #[inline(always)]
     pub(super) fn store_explicit_depth(depth: usize) {
         compiler_fence(Ordering::SeqCst);
-        EXPLICIT_DEPTH.store(depth, Ordering::Release);
+        EXPLICIT_DEPTH.store(depth, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
     }
 
@@ -528,6 +538,11 @@ mod imp {
 
     #[inline(always)]
     pub(super) fn enter_with_cause(_cause_id: u32) {}
+
+    #[inline(always)]
+    pub(super) fn enter_fast() {
+        enter_with_cause(0);
+    }
 
     #[inline(always)]
     pub(super) fn exit() {}
@@ -618,6 +633,16 @@ pub const fn enter() {
 #[cfg_attr(not(preempt_compiler), inline(always))]
 pub fn compiler_enter(cause_id: u32) {
     imp::enter_with_cause(cause_id);
+}
+
+/// Enters a compiler-inserted deferral section without recording a cause ID.
+#[doc(hidden)]
+#[unstable(feature = "preempt", issue = "none")]
+#[rustc_diagnostic_item = "preempt_compiler_enter_fast"]
+#[cfg_attr(preempt_compiler, inline(never))]
+#[cfg_attr(not(preempt_compiler), inline(always))]
+pub fn compiler_enter_fast() {
+    imp::enter_fast();
 }
 
 /// Exits a compiler-inserted deferral section.

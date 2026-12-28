@@ -65,6 +65,7 @@ impl NoArgsAttributeParser for RustcPreemptRuntimeParser {
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
         Allow(Target::Crate),
         Allow(Target::Fn),
+        Allow(Target::Closure),
         Allow(Target::Impl { of_trait: false }),
         Allow(Target::Impl { of_trait: true }),
         Allow(Target::Method(MethodKind::Inherent)),

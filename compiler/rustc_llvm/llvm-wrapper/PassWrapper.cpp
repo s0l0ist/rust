@@ -144,7 +144,11 @@ bool hasLoopOrNonIntrinsicCall(const Function &F) {
       if (const auto *CB = dyn_cast<CallBase>(&I)) {
         if (!CB->isInlineAsm()) {
           const Function *Callee = CB->getCalledFunction();
-          if (!Callee || !Callee->isIntrinsic())
+          if (!Callee)
+            return true;
+          if (!Callee->isIntrinsic() &&
+              !(Callee->hasFnAttribute(Attribute::Cold) &&
+                (CB->doesNotReturn() || Callee->doesNotReturn())))
             return true;
         }
       }

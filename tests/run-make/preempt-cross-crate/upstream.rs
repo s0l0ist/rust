@@ -1,3 +1,5 @@
+#![feature(preempt)]
+
 use std::cell::{Cell, UnsafeCell};
 
 thread_local! {
@@ -18,6 +20,12 @@ pub fn priv_compute_loop(xs: &mut [u64]) -> u64 {
     }
 
     sum
+}
+
+#[inline(never)]
+pub fn lifetime_generic_sum(values: &[u64]) -> u64 {
+    assert_eq!(std::sync::preempt::depth(), 0);
+    values.iter().copied().sum()
 }
 
 pub fn get_tls_ptr() -> *mut u64 {

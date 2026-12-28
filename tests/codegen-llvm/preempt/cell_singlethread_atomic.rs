@@ -21,7 +21,7 @@ pub fn pure_scalar_add(a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub unsafe fn raw_cell_write(ptr: *const Cell<u64>, value: u64) {
+pub unsafe extern "C" fn raw_cell_write(ptr: *const Cell<u64>, value: u64) {
     // CHECK-LABEL: define{{.*}} @raw_cell_write(
     // CHECK-SAME: #[[RAW_ATTR:[0-9]+]]
     // CHECK-NOT: section ".text.preempt_safe"
