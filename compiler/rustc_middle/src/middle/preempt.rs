@@ -184,6 +184,32 @@ impl SummaryFlags {
     pub fn remove(&mut self, other: Self) {
         self.0 &= !other.0;
     }
+
+    pub fn flag_names(self) -> Vec<&'static str> {
+        const ALL: &[(SummaryFlags, &str)] = &[
+            (SummaryFlags::RETURNS_GUARD, "RETURNS_GUARD"),
+            (SummaryFlags::RETURNS_TLS_ORIGIN, "RETURNS_TLS_ORIGIN"),
+            (SummaryFlags::RETURNS_THREAD_ID, "RETURNS_THREAD_ID"),
+            (SummaryFlags::RETURNS_UNKNOWN_RAW, "RETURNS_UNKNOWN_RAW"),
+            (SummaryFlags::RETURNS_TLS_VALUE, "RETURNS_TLS_VALUE"),
+            (SummaryFlags::SELF_EMITS_POISON, "SELF_EMITS_POISON"),
+            (SummaryFlags::CALLER_MUST_POISON, "CALLER_MUST_POISON"),
+            (SummaryFlags::HAS_UNRELEASED_ACQUIRE, "HAS_UNRELEASED_ACQUIRE"),
+            (SummaryFlags::HAS_UNACQUIRED_RELEASE, "HAS_UNACQUIRED_RELEASE"),
+            (SummaryFlags::EXPOSES_ARG_ADDR, "EXPOSES_ARG_ADDR"),
+            (SummaryFlags::RETURNS_ARG_ADDR, "RETURNS_ARG_ADDR"),
+            (SummaryFlags::ESCAPES_ARG_TO_GLOBAL, "ESCAPES_ARG_TO_GLOBAL"),
+            (SummaryFlags::STORES_ARG_TO_UPVAR, "STORES_ARG_TO_UPVAR"),
+            (SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL, "HAS_LOOP_OR_OPAQUE_CALL"),
+        ];
+        let mut names = Vec::new();
+        for &(flag, name) in ALL {
+            if self.contains(flag) {
+                names.push(name);
+            }
+        }
+        names
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Decodable, Encodable, StableHash)]
@@ -605,6 +631,59 @@ pub fn is_preempt_boundary_attr(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
         && (tcx.preempt_def_attrs(def_id) & ATTR_BOUNDARY) != 0
 }
 
+pub fn matches_preempt_trace_filter(filter: &str, candidate: &str) -> bool {
+    if filter == "all" || filter == "*" {
+        return true;
+    }
+    filter
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .any(|part| part == "all" || part == "*" || candidate.contains(part))
+}
+
+pub fn indirect_shim_decision_for_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target: ty::Instance<'tcx>,
+    summary: PreemptSummary,
+) -> (IndirectShimDecision, bool) {
+    if summary.is_runtime_internal()
+        || summary.is_boundary()
+        || (summary.body_effect != BodyEffect::RequiresCallerDeferral
+            && !summary.has_any_return_obligation())
+    {
+        return (IndirectShimDecision::None, true);
+    }
+    let def_id = target.def_id();
+    if tcx.is_foreign_item(def_id)
+        || (matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
+            && tcx
+                .codegen_fn_attrs(def_id)
+                .flags
+                .contains(crate::middle::codegen_fn_attrs::CodegenFnAttrFlags::NAKED))
+    {
+        return (IndirectShimDecision::None, true);
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let target_ty = target.ty(tcx, env);
+    if matches!(target_ty.kind(), ty::FnDef(..) | ty::FnPtr(..))
+        && !target_ty.fn_sig_abi(tcx).is_rustic_abi()
+    {
+        return (IndirectShimDecision::None, true);
+    }
+    let output_ty = match target_ty.kind() {
+        ty::FnDef(..) | ty::FnPtr(..) => {
+            Some(tcx.instantiate_bound_regions_with_erased(target_ty.fn_sig(tcx)).output())
+        }
+        ty::Closure(_, args) => {
+            Some(tcx.instantiate_bound_regions_with_erased(args.as_closure().sig()).output())
+        }
+        _ => None,
+    };
+    let output_is_guard_free = output_ty.is_none_or(|ty| ty.is_preempt_guard_free(tcx, env));
+    (summary.indirect_shim_decision(output_is_guard_free), output_is_guard_free)
+}
+
 pub fn wrap_indirect_preempt_instance<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: ty::Instance<'tcx>,
@@ -616,42 +695,26 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
     }
     let make_reason = |target: ty::Instance<'tcx>| {
         let summary = tcx.preempt_mono_summary(target);
-        if summary.is_runtime_internal()
-            || summary.is_boundary()
-            || (summary.body_effect != BodyEffect::RequiresCallerDeferral
-                && !summary.has_any_return_obligation())
-        {
-            return None;
-        }
-        let def_id = target.def_id();
-        if tcx.is_foreign_item(def_id)
-            || (matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
-                && tcx
-                    .codegen_fn_attrs(def_id)
-                    .flags
-                    .contains(crate::middle::codegen_fn_attrs::CodegenFnAttrFlags::NAKED))
-        {
-            return None;
-        }
-        let env = ty::TypingEnv::fully_monomorphized();
-        let target_ty = target.ty(tcx, env);
-        if matches!(target_ty.kind(), ty::FnDef(..) | ty::FnPtr(..))
-            && !target_ty.fn_sig_abi(tcx).is_rustic_abi()
-        {
-            return None;
-        }
-        let output_ty = match target_ty.kind() {
-            ty::FnDef(..) | ty::FnPtr(..) => {
-                Some(tcx.instantiate_bound_regions_with_erased(target_ty.fn_sig(tcx)).output())
+        let (decision, output_is_guard_free) =
+            indirect_shim_decision_for_instance(tcx, target, summary);
+        if let Some(filter) = tcx.sess.opts.unstable_opts.preempt_trace.as_deref() {
+            let display = crate::ty::print::with_no_trimmed_paths!(target.to_string());
+            let symbol = tcx.symbol_name(target).name;
+            if matches_preempt_trace_filter(filter, &display)
+                || matches_preempt_trace_filter(filter, symbol)
+            {
+                let flag_names = summary.flags.flag_names().join(", ");
+                eprintln!(
+                    "[preempt-trace][shim] {display} -> decision={decision:?} output_guard_free={output_is_guard_free} role={:?} effect={:?} flags=[{flag_names}] guard_args=0x{:x} tls_args=0x{:x} cause={}",
+                    summary.role,
+                    summary.body_effect,
+                    summary.guard_args_mask,
+                    summary.tls_args_mask,
+                    summary.diagnostic_cause.label(),
+                );
             }
-            ty::Closure(_, args) => {
-                Some(tcx.instantiate_bound_regions_with_erased(args.as_closure().sig()).output())
-            }
-            _ => None,
-        };
-        let output_is_guard_free =
-            output_ty.is_none_or(|ty| ty.is_preempt_guard_free(tcx, env));
-        match summary.indirect_shim_decision(output_is_guard_free) {
+        }
+        match decision {
             IndirectShimDecision::None => None,
             IndirectShimDecision::DeferOnly => Some(ty::ReifyReason::PreemptIndirect {
                 poison: false,

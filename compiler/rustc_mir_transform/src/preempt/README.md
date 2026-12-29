@@ -149,7 +149,7 @@ Keep preemption work as a clean history on top of `upstream/main` so future sync
 | `async` or `on` | Emits deferral regions and compiler-verified asynchronous safepoints |
 | `hybrid` | Uses asynchronous safepoints for eligible functions and synchronous polls for safe loops in mixed functions |
 
-`-Z preempt-poll-budget=<N>` sets the loop poll stride. `-Z preempt-diagnostics=<level>` controls summary diagnostics. `-Z preempt-emit-causes=yes` enables runtime cause-site tables, and `-Z preempt-summary-report=<path>` appends JSONL summaries.
+`-Z preempt-poll-budget=<N>` sets the loop poll stride. `-Z preempt-diagnostics=<level>` controls summary and per-origin span diagnostics (`none`, `summary`, `detailed`). `-Z preempt-trace=<filter>` prints three-stage causal traces to stderr (`[preempt-trace][mir]` with per-block origin spans and multi-hop contributing callees, `[preempt-trace][shim]` for indirect reification decisions, and `[preempt-trace][llvm]` for `PassWrapper.cpp` section-leaf, `NoInline`, safe-loop outlining, and sanitizer verdicts) for functions matching `all`, `*`, or comma-separated substrings. `-Z preempt-summary-report=<path>` appends monomorphized JSONL summaries (including `instance`, `symbol`, `role`, decoded `flag_names`, argument masks, `indirect_shim`, and `origin_span`). Enabling `-Z preempt-diagnostics`, `-Z preempt-trace`, or `-Z preempt-summary-report` leaves generated MIR and LLVM IR unchanged. `-Z preempt-emit-causes=yes` enables runtime cause-site tables.
 
 ## 9. Documented Exceptions and Tradeoffs
 

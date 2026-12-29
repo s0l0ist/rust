@@ -2561,6 +2561,8 @@ unsafe extern "C" {
         LLVMPlugins: *const c_uchar, // See "PTR_LEN_STR".
         LLVMPluginsLen: size_t,
         EmitsAsyncSafepoints: bool,
+        PreemptTraceFilter: *const c_uchar,
+        PreemptTraceFilterLen: size_t,
     ) -> LLVMRustResult;
     pub(crate) fn LLVMRustPrintModule<'ll>(
         M: Module<'ll>,

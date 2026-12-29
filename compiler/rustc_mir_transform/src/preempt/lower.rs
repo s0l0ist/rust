@@ -44,31 +44,34 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
     }
     let summary = rustc_middle::middle::preempt::lookup_codegen_summary(tcx, instance);
     let def_id = instance.def_id();
-    if tcx.is_compiler_builtins(def_id.krate)
-        || summary.is_runtime_internal()
+    if tcx.is_compiler_builtins(def_id.krate) {
+        return None;
+    }
+    let wants_observe = super::diagnostics::wants_preempt_observation(tcx, instance);
+    if summary.is_runtime_internal()
         || summary.is_boundary()
         || super::analysis::is_naked_fn(tcx, def_id)
         || rustc_middle::middle::preempt::has_preempt_uninstrumented_attr(tcx, def_id)
     {
+        if wants_observe {
+            super::diagnostics::observe_skipped_instance(tcx, instance, summary);
+        }
         return None;
     }
-    if summary.is_section_protected_leaf()
-        && tcx.sess.opts.unstable_opts.preempt_diagnostics
-            == rustc_session::config::PreemptDiagnostics::None
-        && tcx.sess.opts.unstable_opts.preempt_summary_report.is_none()
-    {
+    if summary.is_section_protected_leaf() {
+        if wants_observe {
+            super::diagnostics::observe_skipped_instance(tcx, instance, summary);
+        }
         return None;
     }
     let mode = tcx.sess.opts.unstable_opts.preempt_mode;
-    if summary.body_effect == BodyEffect::Preemptible
-        && !summary.has_any_return_obligation()
-        && tcx.sess.opts.unstable_opts.preempt_diagnostics
-            == rustc_session::config::PreemptDiagnostics::None
-        && tcx.sess.opts.unstable_opts.preempt_summary_report.is_none()
-    {
+    if summary.body_effect == BodyEffect::Preemptible && !summary.has_any_return_obligation() {
         if !mode.emits_sync_polls()
             || !summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
         {
+            if wants_observe {
+                super::diagnostics::observe_skipped_instance(tcx, instance, summary);
+            }
             return None;
         }
         let raw_body = tcx.instance_mir(instance.def);
@@ -76,6 +79,9 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
             || (mode == rustc_session::config::PreemptMode::Hybrid
                 && !has_direct_non_async_safe_op(tcx, raw_body))
         {
+            if wants_observe {
+                super::diagnostics::observe_skipped_instance(tcx, instance, summary);
+            }
             return None;
         }
     }
@@ -105,7 +111,9 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
         analysis.safe_blocks = safe_blocks;
         body.basic_blocks.invalidate_cfg_cache();
     }
-    super::diagnostics::emit_preempt_diagnostics(tcx, def_id, analysis.summary, &analysis);
+    if wants_observe {
+        super::diagnostics::observe_analyzed_instance(tcx, instance, &body, &analysis);
+    }
     let has_safe_loop = has_safe_loop(&body, &analysis);
     let needs_hybrid_sync_fallback = mode == rustc_session::config::PreemptMode::Hybrid
         && (analysis.summary.body_effect != BodyEffect::Preemptible

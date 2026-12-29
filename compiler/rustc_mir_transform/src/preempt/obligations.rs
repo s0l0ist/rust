@@ -375,8 +375,6 @@ pub(crate) fn is_section_protected_tls_leaf<'tcx>(
     if !tcx.sess.opts.unstable_opts.preempt_mode.emits_async_safepoints()
         || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
         || tcx.sess.opts.unstable_opts.preempt_emit_causes
-        || tcx.sess.opts.unstable_opts.preempt_diagnostics
-            != rustc_session::config::PreemptDiagnostics::None
         || matches!(
             instance.def,
             ty::InstanceKind::Shim(ty::ShimKind::Reify(

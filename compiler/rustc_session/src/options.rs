@@ -2951,6 +2951,8 @@ options! {
         "loop iteration stride for compiler-inserted synchronous preemption polls (0 = every eligible backedge)"),
     preempt_summary_report: Option<PathBuf> = (None, parse_opt_pathbuf, [TRACKED],
         "append per-function preemption analysis summaries as JSONL to the given file path"),
+    preempt_trace: Option<String> = (None, parse_opt_string, [UNTRACKED],
+        "trace preemption MIR analysis, indirect shims, and LLVM safepoint verdicts to stderr for matching functions (`all` or comma-separated substrings)"),
     #[rustc_lint_opt_deny_field_access("use `Session::print_codegen_stats` instead of this field")]
     print_codegen_stats: bool = (false, parse_bool, [UNTRACKED],
         "print codegen statistics (default: no)"),

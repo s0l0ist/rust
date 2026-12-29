@@ -82,11 +82,47 @@ DEFINE_STDCXX_CONVERSION_FUNCTIONS(TargetMachine, LLVMTargetMachineRef)
 
 namespace {
 
-bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
+bool matchesPreemptTrace(StringRef Filter, StringRef Name) {
+  if (Filter.empty())
+    return false;
+  if (Filter == "all" || Filter == "*")
+    return true;
+  while (!Filter.empty()) {
+    auto [Part, Rest] = Filter.split(',');
+    Part = Part.trim();
+    if (!Part.empty() &&
+        (Part == "all" || Part == "*" || Name.contains(Part)))
+      return true;
+    Filter = Rest;
+  }
+  return false;
+}
+
+std::string formatInstructionBrief(const Instruction &I) {
+  std::string Buf;
+  raw_string_ostream OS(Buf);
+  I.print(OS);
+  StringRef Trimmed = StringRef(OS.str()).trim();
+  if (Trimmed.size() > 140)
+    return (Trimmed.take_front(140) + "...").str();
+  return Trimmed.str();
+}
+
+bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind,
+                               std::string *UnsafeReason = nullptr) {
+  auto fail = [&](Twine Msg) {
+    if (UnsafeReason)
+      *UnsafeReason = Msg.str();
+    return false;
+  };
   if (F.hasAvailableExternallyLinkage() ||
       F.hasFnAttribute("rust-preempt-no-safepoints") ||
       F.getMetadata(MarkerMDKind)) {
-    return false;
+    if (F.hasAvailableExternallyLinkage())
+      return fail("available_externally linkage");
+    if (F.hasFnAttribute("rust-preempt-no-safepoints"))
+      return fail("attribute rust-preempt-no-safepoints");
+    return fail("function-level rust.preempt.marker metadata");
   }
   const DataLayout &DL = F.getDataLayout();
   for (const BasicBlock &BB : F) {
@@ -100,7 +136,8 @@ bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
           isa<CatchSwitchInst>(&I) ||
           isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I) ||
           isa<FenceInst>(&I)) {
-        return false;
+        return fail(Twine("disallowed instruction: ") +
+                    formatInstructionBrief(I));
       }
 
       if (auto *LI = dyn_cast<LoadInst>(&I)) {
@@ -108,20 +145,23 @@ bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
             (LI->isAtomic() &&
              LI->getSyncScopeID() != SyncScope::SingleThread &&
              DL.getTypeStoreSizeInBits(LI->getType()) > 64))
-          return false;
+          return fail(Twine("volatile or >64-bit atomic load: ") +
+                      formatInstructionBrief(I));
       } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
         if (SI->isVolatile() ||
             (SI->isAtomic() &&
              SI->getSyncScopeID() != SyncScope::SingleThread &&
              DL.getTypeStoreSizeInBits(SI->getValueOperand()->getType()) > 64))
-          return false;
+          return fail(Twine("volatile or >64-bit atomic store: ") +
+                      formatInstructionBrief(I));
       }
 
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (CB->isInlineAsm()) {
           auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
           if (!IA || !IA->getAsmString().empty())
-            return false;
+            return fail(Twine("non-empty inline asm: ") +
+                        formatInstructionBrief(I));
         } else if (const Value *CalledOperand = CB->getCalledOperand()) {
           if (auto *Callee =
                   dyn_cast<Function>(CalledOperand->stripPointerCasts())) {
@@ -130,7 +170,7 @@ bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
                 Name.starts_with("preempt_compiler_") ||
                 (Name.contains("4core4sync7preempt") &&
                  Name.contains("compiler_")))
-              return false;
+              return fail(Twine("preempt runtime helper call: ") + Name);
           }
         }
       }
@@ -167,7 +207,8 @@ bool isPreemptHelperOrRuntimeFn(const Function &F) {
 }
 
 void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
-                                      unsigned SafePointMDKind) {
+                                      unsigned SafePointMDKind,
+                                      StringRef TraceFilter) {
   SmallVector<Function *, 32> Candidates;
   for (Function &F : M) {
     if (!F.isDeclaration() && !F.hasFnAttribute("rust-preempt-safe") &&
@@ -177,6 +218,7 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
   }
 
   for (Function *F : Candidates) {
+    bool TraceFn = matchesPreemptTrace(TraceFilter, F->getName());
     DenseSet<BasicBlock *> TriedHeaders;
     for (unsigned ExtractionCount = 0; ExtractionCount < 16;
          ++ExtractionCount) {
@@ -205,9 +247,15 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
           continue;
 
         bool IsOutlineSafe = true;
+        std::string SkipReason;
+        auto rejectLoop = [&](Twine Reason) {
+          IsOutlineSafe = false;
+          if (TraceFn && SkipReason.empty())
+            SkipReason = Reason.str();
+        };
         for (BasicBlock *BB : L->blocks()) {
           if (BB->isEHPad() || BB->hasAddressTaken()) {
-            IsOutlineSafe = false;
+            rejectLoop("EH pad or address-taken block");
             break;
           }
 
@@ -219,7 +267,8 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
             if (isa<InvokeInst>(&I) || I.isEHPad() ||
                 I.getMetadata(MarkerMDKind) || isa<AllocaInst>(&I) ||
                 isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I)) {
-              IsOutlineSafe = false;
+              rejectLoop(Twine("disallowed loop instruction: ") +
+                         formatInstructionBrief(I));
               break;
             }
 
@@ -229,7 +278,8 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
             if (auto *FI = dyn_cast<FenceInst>(&I)) {
               if (isSingleThreadFence(*FI) && HasPollPointCall)
                 continue;
-              IsOutlineSafe = false;
+              rejectLoop(Twine("non-poll fence in loop: ") +
+                         formatInstructionBrief(I));
               break;
             }
 
@@ -239,7 +289,8 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
                    LI->getSyncScopeID() != SyncScope::SingleThread &&
                    F->getDataLayout().getTypeStoreSizeInBits(LI->getType()) >
                        64)) {
-                IsOutlineSafe = false;
+                rejectLoop(Twine("volatile or >64-bit atomic load in loop: ") +
+                           formatInstructionBrief(I));
                 break;
               }
             } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
@@ -248,7 +299,8 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
                    SI->getSyncScopeID() != SyncScope::SingleThread &&
                    F->getDataLayout().getTypeStoreSizeInBits(
                        SI->getValueOperand()->getType()) > 64)) {
-                IsOutlineSafe = false;
+                rejectLoop(Twine("volatile or >64-bit atomic store in loop: ") +
+                           formatInstructionBrief(I));
                 break;
               }
             }
@@ -257,7 +309,8 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
               if (CB->isInlineAsm()) {
                 const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
                 if (!IA || !IA->getAsmString().empty()) {
-                  IsOutlineSafe = false;
+                  rejectLoop(Twine("inline asm in loop: ") +
+                             formatInstructionBrief(I));
                   break;
                 }
               } else {
@@ -268,7 +321,9 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
                      (Callee->isDeclaration() ||
                       !Callee->hasFnAttribute("rust-preempt-safe") ||
                       isPreemptHelperOrRuntimeFn(*Callee)))) {
-                  IsOutlineSafe = false;
+                  rejectLoop(
+                      Twine("non-safe or external call in loop: ") +
+                      (Callee ? Callee->getName() : StringRef("<indirect>")));
                   break;
                 }
               }
@@ -278,6 +333,11 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
             break;
         }
         if (!IsOutlineSafe) {
+          if (TraceFn) {
+            errs() << "[preempt-trace][llvm] outline-safe-loop skipped "
+                   << F->getName() << " header=" << Header->getName() << ": "
+                   << SkipReason << "\n";
+          }
           TriedHeaders.insert(Header);
           continue;
         }
@@ -295,14 +355,25 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
                          /*DeallocationBlocks=*/{},
                          /*Suffix=*/"preempt_loop");
         if (!CE.isEligible()) {
+          if (TraceFn) {
+            errs() << "[preempt-trace][llvm] outline-safe-loop skipped "
+                   << F->getName() << " header=" << Header->getName()
+                   << ": CodeExtractor::isEligible() returned false\n";
+          }
           TriedHeaders.insert(Header);
           continue;
         }
 
         Function *Outlined = CE.extractCodeRegion(CEAC);
         TriedHeaders.insert(Header);
-        if (!Outlined)
+        if (!Outlined) {
+          if (TraceFn) {
+            errs() << "[preempt-trace][llvm] outline-safe-loop skipped "
+                   << F->getName() << " header=" << Header->getName()
+                   << ": CodeExtractor::extractCodeRegion() returned null\n";
+          }
           continue;
+        }
 
         Outlined->setMetadata(SafePointMDKind, nullptr);
 
@@ -328,13 +399,25 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
           }
         }
 
-        if (isPreemptSafeInstructions(*Outlined, MarkerMDKind)) {
+        std::string OutlinedUnsafeReason;
+        if (isPreemptSafeInstructions(
+                *Outlined, MarkerMDKind,
+                TraceFn ? &OutlinedUnsafeReason : nullptr)) {
           Outlined->setLinkage(GlobalValue::InternalLinkage);
           Outlined->removeFnAttr(Attribute::AlwaysInline);
           Outlined->removeFnAttr(Attribute::InlineHint);
           Outlined->addFnAttr(Attribute::NoInline);
           Outlined->removeFnAttr("rust-preempt-safe-leaf");
           Outlined->addFnAttr("rust-preempt-safe");
+          if (TraceFn) {
+            errs() << "[preempt-trace][llvm] outline-safe-loop extracted "
+                   << F->getName() << " header=" << Header->getName() << " -> "
+                   << Outlined->getName() << "\n";
+          }
+        } else if (TraceFn) {
+          errs() << "[preempt-trace][llvm] outline-safe-loop rejected outlined "
+                 << Outlined->getName() << " from " << F->getName() << ": "
+                 << OutlinedUnsafeReason << "\n";
         }
 
         ExtractedLoop = true;
@@ -350,13 +433,17 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
 class OutlineSafeLoopsPass : public PassInfoMixin<OutlineSafeLoopsPass> {
   unsigned MarkerMDKind;
   unsigned SafePointMDKind;
+  std::string TraceFilter;
 
 public:
-  OutlineSafeLoopsPass(unsigned MarkerMDKind, unsigned SafePointMDKind)
-      : MarkerMDKind(MarkerMDKind), SafePointMDKind(SafePointMDKind) {}
+  OutlineSafeLoopsPass(unsigned MarkerMDKind, unsigned SafePointMDKind,
+                       std::string TraceFilter)
+      : MarkerMDKind(MarkerMDKind), SafePointMDKind(SafePointMDKind),
+        TraceFilter(std::move(TraceFilter)) {}
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
-    outlineSafeLoopsInMixedFunctions(M, MarkerMDKind, SafePointMDKind);
+    outlineSafeLoopsInMixedFunctions(M, MarkerMDKind, SafePointMDKind,
+                                     TraceFilter);
     return PreservedAnalyses::none();
   }
 };
@@ -366,12 +453,14 @@ class PreemptSafePointSanitizePass
   bool StripMarkers;
   bool KeepPCSections;
   const char *SafeSection;
+  std::string TraceFilter;
 
 public:
   PreemptSafePointSanitizePass(bool StripMarkers, bool KeepPCSections,
-                               const char *SafeSection)
+                               const char *SafeSection,
+                               std::string TraceFilter)
       : StripMarkers(StripMarkers), KeepPCSections(KeepPCSections),
-        SafeSection(SafeSection) {}
+        SafeSection(SafeSection), TraceFilter(std::move(TraceFilter)) {}
 
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
     if (F.isDeclaration())
@@ -427,11 +516,28 @@ public:
       return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
     }
 
-    bool IsSafe = SafeSection &&
-                  (!F.hasSection() || F.getSection() == SafeSection) &&
-                  isPreemptSafeInstructions(F, MarkerMDKind);
+    bool TraceFn = matchesPreemptTrace(TraceFilter, F.getName());
+    std::string UnsafeReason;
+    bool IsSafe = true;
+    if (!SafeSection) {
+      IsSafe = false;
+      if (TraceFn)
+        UnsafeReason = "no safe section for target object format";
+    } else if (F.hasSection() && F.getSection() != SafeSection) {
+      IsSafe = false;
+      if (TraceFn)
+        UnsafeReason =
+            (Twine("explicit link section ") + F.getSection()).str();
+    } else if (!isPreemptSafeInstructions(
+                   F, MarkerMDKind, TraceFn ? &UnsafeReason : nullptr)) {
+      IsSafe = false;
+    }
 
     if (!IsSafe) {
+      if (TraceFn) {
+        errs() << "[preempt-trace][llvm] sanitize stripped rust-preempt-safe on "
+               << F.getName() << ": " << UnsafeReason << "\n";
+      }
       F.removeFnAttr("rust-preempt-safe");
       F.removeFnAttr("rust-preempt-safe-leaf");
       Changed = true;
@@ -441,6 +547,10 @@ public:
       }
       stripFunctionSafePoints();
       return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+    if (TraceFn && StripMarkers) {
+      errs() << "[preempt-trace][llvm] sanitize kept safe " << F.getName()
+             << " section=" << SafeSection << "\n";
     }
 
     if (StripMarkers) {
@@ -1184,10 +1294,14 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     LLVMRustSelfProfileAfterPassCallback AfterPassCallback,
     const char *PostEnzymePasses, size_t PostEnzymePassesLen,
     const char *ExtraPasses, size_t ExtraPassesLen, const char *LLVMPlugins,
-    size_t LLVMPluginsLen, bool EmitsAsyncSafepoints) {
+    size_t LLVMPluginsLen, bool EmitsAsyncSafepoints,
+    const char *PreemptTraceFilterPtr, size_t PreemptTraceFilterLen) {
   Module *TheModule = unwrap(ModuleRef);
   TargetMachine *TM = unwrap(TMRef);
   OptimizationLevel OptLevel = fromRust(OptLevelRust);
+  StringRef PreemptTraceFilter(
+      PreemptTraceFilterPtr ? PreemptTraceFilterPtr : "",
+      PreemptTraceFilterPtr ? PreemptTraceFilterLen : 0);
 
   PipelineTuningOptions PTO;
   PTO.LoopUnrolling = UnrollLoops;
@@ -1450,14 +1564,15 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     MPM.addPass(createModuleToFunctionPassAdaptor(
         PreemptSafePointSanitizePass(StripMarkers,
                                      TargetTriple.isOSBinFormatELF(),
-                                     SafeSection)));
+                                     SafeSection, PreemptTraceFilter.str())));
   };
   auto AddPreemptSafeLoopOutliner = [&] {
     unsigned MarkerMDKind =
         TheModule->getContext().getMDKindID("rust.preempt.marker");
     unsigned SafePointMDKind =
         TheModule->getContext().getMDKindID("rust.preempt.safepoint");
-    MPM.addPass(OutlineSafeLoopsPass(MarkerMDKind, SafePointMDKind));
+    MPM.addPass(OutlineSafeLoopsPass(MarkerMDKind, SafePointMDKind,
+                                     PreemptTraceFilter.str()));
   };
   bool NeedThinLTOBufferPasses = ThinLTOBufferRef != nullptr;
   auto ThinLTOBuffer = std::make_unique<LLVMRustBuffer>();
@@ -1626,16 +1741,27 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     unsigned MarkerMDKind =
         TheModule->getContext().getMDKindID("rust.preempt.marker");
     for (Function &F : *TheModule) {
+      bool TraceFn = matchesPreemptTrace(PreemptTraceFilter, F.getName());
       if (F.hasFnAttribute("rust-preempt-section-leaf")) {
         F.removeFnAttr("rust-preempt-safe");
         F.removeFnAttr("rust-preempt-safe-leaf");
         F.removeFnAttr(Attribute::AlwaysInline);
         F.removeFnAttr(Attribute::InlineHint);
         F.addFnAttr(Attribute::NoInline);
+        if (TraceFn) {
+          errs() << "[preempt-trace][llvm] pre-opt section-leaf noinline on "
+                 << F.getName() << "\n";
+        }
       }
       if (F.isDeclaration() || !F.hasFnAttribute("rust-preempt-safe"))
         continue;
-      if (!isPreemptSafeInstructions(F, MarkerMDKind)) {
+      std::string UnsafeReason;
+      if (!isPreemptSafeInstructions(F, MarkerMDKind,
+                                     TraceFn ? &UnsafeReason : nullptr)) {
+        if (TraceFn) {
+          errs() << "[preempt-trace][llvm] pre-opt stripped rust-preempt-safe on "
+                 << F.getName() << ": " << UnsafeReason << "\n";
+        }
         F.removeFnAttr("rust-preempt-safe");
         F.removeFnAttr("rust-preempt-safe-leaf");
       }
@@ -1643,6 +1769,7 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     for (Function &F : *TheModule) {
       if (F.isDeclaration())
         continue;
+      bool TraceCaller = matchesPreemptTrace(PreemptTraceFilter, F.getName());
       bool CallerSafe = F.hasFnAttribute("rust-preempt-safe");
       bool CallerSectionLeaf =
           F.hasFnAttribute("rust-preempt-section-leaf");
@@ -1658,6 +1785,12 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                  !Callee->hasFnAttribute("rust-preempt-safe"))) {
               CB->removeFnAttr(Attribute::AlwaysInline);
               CB->setIsNoInline();
+              if (TraceCaller) {
+                errs() << "[preempt-trace][llvm] pre-opt force noinline call "
+                       << F.getName() << " -> "
+                       << (Callee ? Callee->getName() : StringRef("<indirect>"))
+                       << " (safe caller -> non-safe callee)\n";
+              }
             }
           } else if (CallerSectionLeaf && Callee && !Callee->isDeclaration() &&
                      Callee->hasFnAttribute("rust-preempt-safe-leaf") &&
@@ -1669,6 +1802,12 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                      !Callee->hasFnAttribute("rust-preempt-safe-leaf")) {
             CB->removeFnAttr(Attribute::AlwaysInline);
             CB->setIsNoInline();
+            if (TraceCaller ||
+                matchesPreemptTrace(PreemptTraceFilter, Callee->getName())) {
+              errs() << "[preempt-trace][llvm] pre-opt force noinline call "
+                     << F.getName() << " -> " << Callee->getName()
+                     << " (non-safe caller -> non-leaf safe callee)\n";
+            }
           }
         }
       }
