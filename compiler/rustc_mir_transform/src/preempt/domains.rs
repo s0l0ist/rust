@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use rustc_data_structures::fx::FxHashSet;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::preempt::PreemptTyProps;
@@ -15,6 +16,7 @@ const FLAG_PREEMPT_VALUE_KNOWN: u8 = 1 << 2;
 const FLAG_PREEMPT_VALUE_VAL: u8 = 1 << 3;
 const FLAG_NEEDS_DROP_KNOWN: u8 = 1 << 4;
 const FLAG_NEEDS_DROP_VAL: u8 = 1 << 5;
+const MAX_CONST_ALLOCATIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PointerOrigin {
@@ -35,7 +37,6 @@ impl SmallLocalSet {
         Self::default()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0 && self.overflow.is_none()
     }
@@ -799,7 +800,11 @@ pub(crate) fn transfer_block_liveness_backward(
                         }
                         record_operand_reads(in_value, live);
                     }
-                    _ => {}
+                    InlineAsmOperand::Out { place: None, .. }
+                    | InlineAsmOperand::Const { .. }
+                    | InlineAsmOperand::SymFn { .. }
+                    | InlineAsmOperand::SymStatic { .. }
+                    | InlineAsmOperand::Label { .. } => {}
                 }
             }
         }
@@ -894,30 +899,126 @@ pub(crate) fn operand_is_global_static<'tcx>(
 ) -> bool {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => global_static_locals.contains(place.local),
-        Operand::Constant(constant) => constant_global_static_def_id(tcx, constant)
-            .is_some_and(|def_id| !tcx.is_thread_local_static(def_id)),
+        Operand::Constant(constant) => scan_const_alloc_flags(tcx, constant).has_global_static,
         Operand::RuntimeChecks(_) => false,
     }
+}
+
+#[derive(Default)]
+struct ConstAllocFlags {
+    has_global_static: bool,
+    has_mutable_global_static: bool,
+    has_thread_local_static: bool,
+    truncated: bool,
+}
+
+fn scan_const_alloc_flags<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> ConstAllocFlags {
+    fn visit_alloc<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        alloc_id: interpret::AllocId,
+        visited: &mut FxHashSet<interpret::AllocId>,
+        flags: &mut ConstAllocFlags,
+    ) {
+        if flags.truncated || visited.contains(&alloc_id) {
+            return;
+        }
+        if visited.len() >= MAX_CONST_ALLOCATIONS {
+            flags.has_global_static = true;
+            flags.has_mutable_global_static = true;
+            flags.truncated = true;
+            return;
+        }
+        visited.insert(alloc_id);
+
+        match tcx.global_alloc(alloc_id) {
+            interpret::GlobalAlloc::Static(def_id) => {
+                if tcx.is_thread_local_static(def_id) {
+                    flags.has_thread_local_static = true;
+                } else {
+                    flags.has_global_static = true;
+                    if tcx.is_mutable_static(def_id) {
+                        flags.has_mutable_global_static = true;
+                    }
+                }
+            }
+            interpret::GlobalAlloc::Memory(mem) => {
+                for provenance in mem.inner().provenance().ptrs().values() {
+                    visit_alloc(tcx, provenance.alloc_id(), visited, flags);
+                }
+            }
+            interpret::GlobalAlloc::Function { .. }
+            | interpret::GlobalAlloc::VTable(..)
+            | interpret::GlobalAlloc::TypeId { .. } => {}
+        }
+    }
+
+    let mut flags = ConstAllocFlags::default();
+    let mut visited = FxHashSet::default();
+    match constant.const_ {
+        Const::Val(ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)), _) => {
+            visit_alloc(tcx, ptr.provenance.alloc_id(), &mut visited, &mut flags);
+        }
+        Const::Val(ConstValue::Scalar(interpret::Scalar::Int { .. }), _)
+        | Const::Val(ConstValue::ZeroSized, _) => {}
+        Const::Val(ConstValue::Slice { alloc_id, .. }, _)
+        | Const::Val(ConstValue::Indirect { alloc_id, .. }, _) => {
+            visit_alloc(tcx, alloc_id, &mut visited, &mut flags);
+        }
+        Const::Unevaluated(uneval, _) => {
+            if let Ok(val) = tcx.const_eval_resolve(
+                TypingEnv::fully_monomorphized(),
+                uneval,
+                rustc_span::DUMMY_SP,
+            ) {
+                match val {
+                    ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)) => {
+                        visit_alloc(tcx, ptr.provenance.alloc_id(), &mut visited, &mut flags);
+                    }
+                    ConstValue::Scalar(interpret::Scalar::Int { .. }) | ConstValue::ZeroSized => {}
+                    ConstValue::Slice { alloc_id, .. } | ConstValue::Indirect { alloc_id, .. } => {
+                        visit_alloc(tcx, alloc_id, &mut visited, &mut flags);
+                    }
+                }
+            }
+        }
+        Const::Ty(..) => {}
+    }
+    flags
+}
+
+pub(crate) fn constant_has_global_static<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    constant: &ConstOperand<'tcx>,
+) -> bool {
+    scan_const_alloc_flags(tcx, constant).has_global_static
 }
 
 pub(crate) fn constant_global_static_target<'tcx>(
     tcx: TyCtxt<'tcx>,
     constant: &ConstOperand<'tcx>,
 ) -> Option<(rustc_hir::def_id::DefId, u64)> {
-    let Const::Val(ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)), _) = constant.const_ else {
-        return None;
-    };
-    match tcx.global_alloc(ptr.provenance.alloc_id()) {
-        interpret::GlobalAlloc::Static(def_id) => Some((def_id, ptr.into_raw_parts().1.bytes())),
-        _ => None,
+    match constant.const_ {
+        Const::Val(ConstValue::Scalar(interpret::Scalar::Ptr(ptr, _)), _) => {
+            match tcx.global_alloc(ptr.provenance.alloc_id()) {
+                interpret::GlobalAlloc::Static(def_id) => {
+                    Some((def_id, ptr.into_raw_parts().1.bytes()))
+                }
+                interpret::GlobalAlloc::Memory(_)
+                | interpret::GlobalAlloc::Function { .. }
+                | interpret::GlobalAlloc::VTable(..)
+                | interpret::GlobalAlloc::TypeId { .. } => None,
+            }
+        }
+        Const::Val(ConstValue::Scalar(interpret::Scalar::Int { .. }), _)
+        | Const::Val(ConstValue::ZeroSized, _)
+        | Const::Val(ConstValue::Slice { .. }, _)
+        | Const::Val(ConstValue::Indirect { .. }, _)
+        | Const::Ty(..)
+        | Const::Unevaluated(..) => None,
     }
-}
-
-fn constant_global_static_def_id<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    constant: &ConstOperand<'tcx>,
-) -> Option<rustc_hir::def_id::DefId> {
-    constant_global_static_target(tcx, constant).map(|(def_id, _)| def_id)
 }
 
 pub(crate) fn constant_is_mutable_global_static<'tcx>(
@@ -925,8 +1026,7 @@ pub(crate) fn constant_is_mutable_global_static<'tcx>(
     _env: TypingEnv<'tcx>,
     constant: &ConstOperand<'tcx>,
 ) -> bool {
-    constant_global_static_def_id(tcx, constant)
-        .is_some_and(|def_id| !tcx.is_thread_local_static(def_id) && tcx.is_mutable_static(def_id))
+    scan_const_alloc_flags(tcx, constant).has_mutable_global_static
 }
 
 pub(crate) fn constant_is_thread_local_static<'tcx>(
@@ -934,8 +1034,7 @@ pub(crate) fn constant_is_thread_local_static<'tcx>(
     _env: TypingEnv<'tcx>,
     constant: &ConstOperand<'tcx>,
 ) -> bool {
-    constant_global_static_def_id(tcx, constant)
-        .is_some_and(|def_id| tcx.is_thread_local_static(def_id))
+    scan_const_alloc_flags(tcx, constant).has_thread_local_static
 }
 
 pub(crate) fn rvalue_is_mutable_global_static<'tcx>(
@@ -951,15 +1050,24 @@ pub(crate) fn rvalue_is_mutable_global_static<'tcx>(
         Operand::Constant(constant) => constant_is_mutable_global_static(tcx, env, constant),
         Operand::RuntimeChecks(_) => false,
     };
+    let place_is_mutable_static = |place: &Place<'tcx>| {
+        global_mut_static_locals.contains(place.local)
+    };
     match rvalue {
-        Rvalue::Use(operand, _) | Rvalue::Cast(_, operand, _) => {
-            operand_is_mutable_static(operand)
+        Rvalue::Use(operand, _)
+        | Rvalue::Repeat(operand, _)
+        | Rvalue::Cast(_, operand, _)
+        | Rvalue::UnaryOp(_, operand)
+        | Rvalue::WrapUnsafeBinder(operand, _) => operand_is_mutable_static(operand),
+        Rvalue::BinaryOp(_, operands) => {
+            operand_is_mutable_static(&operands.0) || operand_is_mutable_static(&operands.1)
         }
+        Rvalue::Aggregate(_, operands) => operands.iter().any(operand_is_mutable_static),
         Rvalue::Ref(_, _, place)
         | Rvalue::RawPtr(_, place)
         | Rvalue::Reborrow(_, _, place)
-        | Rvalue::CopyForDeref(place) => global_mut_static_locals.contains(place.local),
-        _ => false,
+        | Rvalue::CopyForDeref(place) => place_is_mutable_static(place),
+        Rvalue::ThreadLocalRef(_) | Rvalue::Discriminant(_) => false,
     }
 }
 
@@ -968,15 +1076,27 @@ pub(crate) fn rvalue_is_global_static<'tcx>(
     rvalue: &Rvalue<'tcx>,
     global_static_locals: &DenseBitSet<Local>,
 ) -> bool {
+    let place_is_global_static = |place: &Place<'tcx>| global_static_locals.contains(place.local);
     match rvalue {
-        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+        Rvalue::Use(op, _)
+        | Rvalue::Repeat(op, _)
+        | Rvalue::Cast(_, op, _)
+        | Rvalue::UnaryOp(_, op)
+        | Rvalue::WrapUnsafeBinder(op, _) => {
             operand_is_global_static(tcx, op, global_static_locals)
         }
+        Rvalue::BinaryOp(_, operands) => {
+            operand_is_global_static(tcx, &operands.0, global_static_locals)
+                || operand_is_global_static(tcx, &operands.1, global_static_locals)
+        }
+        Rvalue::Aggregate(_, operands) => operands
+            .iter()
+            .any(|op| operand_is_global_static(tcx, op, global_static_locals)),
         Rvalue::Ref(_, _, place)
         | Rvalue::RawPtr(_, place)
         | Rvalue::Reborrow(_, _, place)
-        | Rvalue::CopyForDeref(place) => global_static_locals.contains(place.local),
-        _ => false,
+        | Rvalue::CopyForDeref(place) => place_is_global_static(place),
+        Rvalue::ThreadLocalRef(_) | Rvalue::Discriminant(_) => false,
     }
 }
 

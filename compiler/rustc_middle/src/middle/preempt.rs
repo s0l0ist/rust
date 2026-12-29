@@ -1,18 +1,19 @@
 use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 pub use rustc_attr_ir::PreemptRootKind;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_macros::{Decodable, Encodable, StableHash};
-use rustc_span::sym;
+use rustc_span::{sym, DUMMY_SP};
 
 use crate::ty::{self, Ty, TyCtxt};
 
 /// Incremented whenever `PreemptSummary` layout or preemption incremental
 /// semantics change so local builds without a git commit hash cleanly
 /// invalidate stale `dep-graph.bin` caches when `-Zpreempt-mode` is enabled.
-pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 16;
+pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 17;
 
 pub fn instance_stable_key<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Fingerprint {
     tcx.with_stable_hashing_context(|mut hcx| {
@@ -678,6 +679,7 @@ pub fn indirect_shim_decision_for_instance<'tcx>(
         ty::Closure(_, args) => {
             Some(tcx.instantiate_bound_regions_with_erased(args.as_closure().sig()).output())
         }
+        ty::Coroutine(_, args) => Some(args.as_coroutine().return_ty()),
         _ => None,
     };
     let output_is_guard_free = output_ty.is_none_or(|ty| ty.is_preempt_guard_free(tcx, env));
@@ -726,58 +728,141 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
             }),
         }
     };
-    match instance.def {
-        ty::InstanceKind::Item(def_id)
-            if matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) =>
+    let env = ty::TypingEnv::fully_monomorphized();
+    let reify_with_reason = |def_id, args, target, fallback, reason| {
+        if !matches!(ty::Instance::try_resolve(tcx, env, def_id, args), Ok(Some(resolved)) if resolved == target)
         {
-            let Some(reason) = make_reason(instance) else { return instance };
-            ty::Instance {
-                def: ty::InstanceKind::Shim(ty::ShimKind::Reify(
-                    def_id,
-                    Some(reason),
-                )),
-                args: instance.args,
-            }
+            return fallback;
         }
-        ty::InstanceKind::Shim(ty::ShimKind::Reify(
-            _,
-            Some(ty::ReifyReason::PreemptIndirect { .. }),
-        )) => instance,
-        ty::InstanceKind::Shim(ty::ShimKind::Reify(def_id, _))
-        | ty::InstanceKind::Shim(ty::ShimKind::VTable(def_id)) => {
-            let env = ty::TypingEnv::fully_monomorphized();
-            let Ok(Some(target)) = ty::Instance::try_resolve(tcx, env, def_id, instance.args) else {
-                return instance;
-            };
-            let Some(reason) = make_reason(target) else { return instance };
-            ty::Instance {
-                def: ty::InstanceKind::Shim(ty::ShimKind::Reify(def_id, Some(reason))),
-                args: instance.args,
-            }
+        ty::Instance {
+            def: ty::InstanceKind::Shim(ty::ShimKind::Reify(def_id, Some(reason))),
+            args,
         }
-        ty::InstanceKind::Shim(ty::ShimKind::ClosureOnce {
-            call_once,
-            closure,
-            track_caller,
-        }) => {
-            let Some(ty::Closure(_, args)) = instance.args.types().next().map(Ty::kind) else {
-                return instance;
-            };
-            let closure_instance = ty::Instance::new_raw(closure, args);
-            let Some(mut reason) = make_reason(closure_instance) else { return instance };
-            reason = ty::ReifyReason::PreemptIndirect { poison: matches!(reason, ty::ReifyReason::PreemptIndirect { poison: true, .. }), track_caller };
-            ty::Instance {
-                def: ty::InstanceKind::Shim(ty::ShimKind::Reify(call_once, Some(reason))),
-                args: instance.args,
+    };
+    let reify_target = |def_id, args, target, fallback| {
+        let Some(reason) = make_reason(target) else { return fallback };
+        reify_with_reason(def_id, args, target, fallback, reason)
+    };
+
+    match instance.def {
+        ty::InstanceKind::Item(def_id) => match tcx.def_kind(def_id) {
+            DefKind::Fn | DefKind::AssocFn => {
+                reify_target(def_id, instance.args, instance, instance)
             }
-        }
-        ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)) => {
-            let Some(reason) = make_reason(instance) else { return instance };
-            ty::Instance {
-                def: ty::InstanceKind::Shim(ty::ShimKind::Reify(instance.def_id(), Some(reason))),
-                args: instance.args,
+            DefKind::Closure if tcx.is_coroutine(def_id) => {
+                let ty::Coroutine(coroutine_def_id, _) = instance.ty(tcx, env).kind() else {
+                    return instance;
+                };
+                let trait_item = if tcx.coroutine_is_async(coroutine_def_id) {
+                    LangItem::FuturePoll
+                } else if tcx.coroutine_is_async_gen(coroutine_def_id) {
+                    LangItem::AsyncIteratorPollNext
+                } else if tcx.coroutine_is_gen(coroutine_def_id) {
+                    LangItem::IteratorNext
+                } else {
+                    LangItem::CoroutineResume
+                };
+                let trait_method = tcx.require_lang_item(trait_item, DUMMY_SP);
+                let coroutine_ty = instance.ty(tcx, env);
+                let shim_args = tcx.mk_args(&[coroutine_ty.into()]);
+                reify_target(trait_method, shim_args, instance, instance)
             }
-        }
-        _ => instance,
+            DefKind::SyntheticCoroutineBody => {
+                let coroutine_ty = instance.ty(tcx, env);
+                let ty::Coroutine(coroutine_def_id, _) = coroutine_ty.kind() else {
+                    return instance;
+                };
+                let trait_item = if tcx.coroutine_is_async(coroutine_def_id) {
+                    LangItem::FuturePoll
+                } else if tcx.coroutine_is_async_gen(coroutine_def_id) {
+                    LangItem::AsyncIteratorPollNext
+                } else if tcx.coroutine_is_gen(coroutine_def_id) {
+                    LangItem::IteratorNext
+                } else {
+                    LangItem::CoroutineResume
+                };
+                let trait_method = tcx.require_lang_item(trait_item, DUMMY_SP);
+                let shim_args = tcx.mk_args(&[coroutine_ty.into()]);
+                reify_target(trait_method, shim_args, instance, instance)
+            }
+            DefKind::Closure => {
+                let ty::Closure(_, args) = instance.ty(tcx, env).kind() else {
+                    // Coroutine closures use their own callable traits and are handled by their
+                    // dedicated shims.
+                    return instance;
+                };
+                let trait_item = match args.as_closure().kind() {
+                    ty::ClosureKind::Fn => LangItem::Fn,
+                    ty::ClosureKind::FnMut => LangItem::FnMut,
+                    ty::ClosureKind::FnOnce => LangItem::FnOnce,
+                };
+                let trait_def = tcx.require_lang_item(trait_item, DUMMY_SP);
+                let trait_method = tcx
+                    .associated_items(trait_def)
+                    .in_definition_order()
+                    .find(|item| item.is_fn())
+                    .unwrap()
+                    .def_id;
+                let closure_ty = Ty::new_closure(tcx, def_id, instance.args);
+                let arg_tuple =
+                    tcx.instantiate_bound_regions_with_erased(args.as_closure().sig()).inputs()[0];
+                let shim_args = tcx.mk_args(&[closure_ty.into(), arg_tuple.into()]);
+                reify_target(trait_method, shim_args, instance, instance)
+            }
+            _ => instance,
+        },
+        ty::InstanceKind::Intrinsic(..)
+        | ty::InstanceKind::LlvmIntrinsic(..)
+        | ty::InstanceKind::Virtual(..) => instance,
+        ty::InstanceKind::Shim(shim) => match shim {
+            ty::ShimKind::Reify(_, Some(ty::ReifyReason::PreemptIndirect { .. })) => instance,
+            ty::ShimKind::Reify(def_id, _) | ty::ShimKind::VTable(def_id) => {
+                let Ok(Some(target)) = ty::Instance::try_resolve(tcx, env, def_id, instance.args)
+                else {
+                    return instance;
+                };
+                reify_target(def_id, instance.args, target, instance)
+            }
+            ty::ShimKind::ClosureOnce { call_once, closure, track_caller, .. } => {
+                let Some(ty::Closure(_, args)) = instance.args.types().next().map(Ty::kind) else {
+                    return instance;
+                };
+                let closure_instance = ty::Instance::new_raw(closure, args);
+                let Some(reason) = make_reason(closure_instance) else { return instance };
+                let reason = ty::ReifyReason::PreemptIndirect {
+                    poison: matches!(reason, ty::ReifyReason::PreemptIndirect { poison: true, .. }),
+                    track_caller,
+                };
+                reify_with_reason(call_once, instance.args, instance, instance, reason)
+            }
+            ty::ShimKind::DropGlue(..) => {
+                reify_target(instance.def_id(), instance.args, instance, instance)
+            }
+            ty::ShimKind::Clone(def_id, clone_ty) => {
+                let shim_args = tcx.mk_args(&[clone_ty.into()]);
+                reify_target(def_id, shim_args, instance, instance)
+            }
+            ty::ShimKind::FnPtr(def_id, fn_ty) => {
+                let fn_sig = tcx.instantiate_bound_regions_with_erased(fn_ty.fn_sig(tcx));
+                let arg_tuple = Ty::new_tup(tcx, fn_sig.inputs());
+                let shim_args = tcx.mk_args(&[fn_ty.into(), arg_tuple.into()]);
+                reify_target(def_id, shim_args, instance, instance)
+            }
+            ty::ShimKind::AsyncDropGlueCtor(def_id, _) => {
+                reify_target(def_id, instance.args, instance, instance)
+            }
+            // These identify coroutine bodies, not function definitions accepted by Reify.
+            ty::ShimKind::FutureDropPoll(..) | ty::ShimKind::AsyncDropGlue(..) => instance,
+            // This shim only moves captures into the returned coroutine; its execution is deferred
+            // until that coroutine is polled.
+            ty::ShimKind::ConstructCoroutineInClosure { .. } => instance,
+            // ThreadLocal's DefId is a static, so it has no function signature for Reify.
+            ty::ShimKind::ThreadLocal(_) => instance,
+            // These shims only materialize or convert function pointers and addresses.
+            ty::ShimKind::FnAddrAsPtr(..)
+            | ty::ShimKind::FnPtrFromPtr(..)
+            | ty::ShimKind::FnStaticInstance(..)
+            | ty::ShimKind::FnStaticAsPtr(..) => instance,
+        },
     }
 }

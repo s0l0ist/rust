@@ -114,6 +114,7 @@ pub(super) struct AnalysisState<'tcx> {
     pub(super) has_thread_id: bool,
     pub(super) has_thread_local_ref: bool,
     pub(super) has_tls_value_read: bool,
+    pub(super) tail_call_requires_caller_deferral: bool,
     pub(super) guard_args_mask: u64,
     pub(super) tls_args_mask: u64,
     pub(super) stores_arg_to_upvar: bool,
@@ -196,8 +197,10 @@ impl<'tcx> AnalysisState<'tcx> {
             if block.is_cleanup {
                 continue;
             }
-            let TerminatorKind::Call { func, args, .. } = &block.terminator.kind else {
-                continue;
+            let (func, args) = match &block.terminator.kind {
+                TerminatorKind::Call { func, args, .. }
+                | TerminatorKind::TailCall { func, args, .. } => (func, args),
+                _ => continue,
             };
             let func_ty = func.ty(&body.local_decls, tcx);
             let def_id = match func_ty.kind() {
@@ -280,6 +283,7 @@ impl<'tcx> AnalysisState<'tcx> {
                 == Some(rustc_middle::middle::preempt::PreemptRootKind::ThreadId),
             has_thread_local_ref: false,
             has_tls_value_read: false,
+            tail_call_requires_caller_deferral: false,
             guard_args_mask: 0,
             tls_args_mask: 0,
             stores_arg_to_upvar: false,
@@ -642,7 +646,12 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     let mut guard_args_mask = analysis.guard_args_mask;
     if let Some(flow) = &analysis.flow {
         for (bb, block) in body.basic_blocks.iter_enumerated() {
-            if block.is_cleanup || !matches!(block.terminator.kind, TerminatorKind::Return) {
+            if block.is_cleanup
+                || !matches!(
+                    block.terminator.kind,
+                    TerminatorKind::Return | TerminatorKind::TailCall { .. }
+                )
+            {
                 continue;
             }
             for local in body.args_iter() {
@@ -662,7 +671,9 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     }
     let mut summary = PreemptSummary {
         role,
-        body_effect: if analysis.deferred.iter().any(|deferred| *deferred) {
+        body_effect: if analysis.tail_call_requires_caller_deferral {
+            BodyEffect::RequiresCallerDeferral
+        } else if analysis.deferred.iter().any(|deferred| *deferred) {
             BodyEffect::SelfContainedDeferred
         } else {
             BodyEffect::Preemptible

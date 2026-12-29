@@ -10,7 +10,7 @@ The verifier status below describes the inspected post-optimization MIR verifier
 
 ## Four-Axis Completeness Methodology
 
-The specification derives its coverage from four axes. The shared OS, hardware, and memory state space includes per-thread state, task switching, memory aliases, machine registers, signals, and platform unwind state. Closed syntactic induction over every variant in compiler/rustc_middle/src/mir/syntax.rs makes each supported MIR construct receive an explicit analysis treatment. Compiler pipeline stage transitions track how obligations move through MIR analysis, lowering, optimization, LLVM verification, object metadata, and runtime admission. Safety and liveness duality requires each safety restriction to retain a useful path to preemption, with the paired progress invariants stating where execution must remain preemptible.
+The specification derives its coverage from four axes. The shared OS, hardware, and memory state space includes per-thread state, task switching, memory aliases, machine registers, signals, and platform unwind state. Closed syntactic induction covers all 13 compiler enums and their 110 variants. The seven MIR syntax enums contribute 70 variants, and InstanceKind, ShimKind, ConstValue, GlobalAlloc, AggregateKind, and Operand contribute 40. Each construct receives an explicit analysis treatment. Compiler pipeline stage transitions track how obligations move through MIR analysis, lowering, optimization, LLVM verification, object metadata, and runtime admission. Safety and liveness duality requires each safety restriction to retain a useful path to preemption, with the paired progress invariants stating where execution must remain preemptible.
 
 Two structural defenses address drift that static review cannot decide completely. Analysis matches over StatementKind, Rvalue, TerminatorKind, CastKind, NonDivergingIntrinsic, UnwindAction, and ProjectionElem must remain exhaustive with zero silent omissions. Post-optimization LLVM verification together with live SIGURG testing enforces the runtime safepoint protocol fail-closed.
 
@@ -338,9 +338,38 @@ Stream and Future vtables that invoke a run_scoped trampoline whose internal ent
 
 **Tradeoff and boundary.** The slow path adds work when a signal arrived during deferral. The runtime makes no bounded-latency claim for a section that never reaches its outer exit.
 
-## Exhaustive 70-Variant MIR Syntax Coverage Table
+## Safety and Liveness Duality Matrix
 
-The table enumerates every variant in the seven MIR syntax enums read from compiler/rustc_middle/src/mir/syntax.rs. “Propagate” means the analysis must carry control-flow, provenance, obligation, call, or unwind facts for that construct. “Hazardous” means the construct can introduce effects that require a deferral, poison, or explicit boundary decision. “Proven no-op” means the construct has no runtime effect relevant to preemption after its documented analysis role has been applied.
+Each row pairs a safety or infrastructure invariant with a nearby program that must retain useful preemption and the check that demonstrates progress.
+
+| Safety or infrastructure invariant | Sharp safe preemptible neighbor program | Governing liveness check |
+| --- | --- | --- |
+| INV-M1 | Read an initialized `OnceLock::get()` or `LazyLock::deref()` value in a pure loop without a mutable alias. | INV-L1 verifies depth-zero execution for immutable reads and pure compute. |
+| INV-M2 | Run task-private `RefCell` work in a loop with no TLS-rooted `!Sync` pool reference. | INV-L1 verifies private accesses do not acquire deferral. |
+| INV-M3 | Iterate over a task-owned unsafe slice whose pointer does not escape. | INV-L1 checks the loop remains in the safepoint allowlist with no per-iteration deferral. |
+| INV-M4 | Mutate a task-local `Rc<RefCell<_>>` between eligible loop polls. | INV-L1 checks depth zero for task-private interior mutability. |
+| INV-S1 | Loop over channel `Sender` and `Receiver` calls with no acquired guard retained across an operation. | INV-L1 checks channel-handle loops remain at depth zero. |
+| INV-S2 | Poll channel or semaphore handles across `&self` calls while holding no permit or lock guard. | INV-L1 checks handle drops do not create a false release obligation. |
+| INV-S3 | Compare a cached `ThreadId` while operating only on task-private state. | INV-L1 checks the comparison path remains preemptible without a protected thread-owned resource. |
+| INV-S4 | Clone and drop standard `Arc` values in a pure compute loop. | INV-L1 checks standard refcount operations add no per-iteration deferral. |
+| INV-C1 | Recover from a caught panic after balanced cleanup, assert deferral depth is zero, then run a pollable loop. | INV-L1 checks recovery reaches depth zero. |
+| INV-C2 | Take a hot path that does not perform a conditional guard or TLS escape. | INV-L1 checks the unescaped path remains unpoisoned and at depth zero. |
+| INV-C3 | Call a known safe Future or Stream vtable with an owned Send and guard-free payload. | INV-L2 checks zero false DeferOnly and Poison vtable shims. |
+| INV-C4 | Invoke a verified trampoline with a pure callback that has no opaque effects. | INV-L2 checks the callback path emits no false poison shim. |
+| INV-C5 | Exercise each proven-no-op syntax arm around a pure loop with zero unsupported effects. | INV-L1 checks eligible instructions remain preemptible after exhaustive classification. |
+| INV-C6 | Use a pure mutually recursive function group whose summaries converge to Preemptible. | INV-L1 checks convergence and depth-zero execution independent of SCC member order. |
+| INV-R1 | Keep `__preempt_safe` and section-leaf functions in distinct safe object sections through linker ICF. | INV-L1 plus object inspection checks their symbols remain separately admitted after linking. |
+| INV-R2 | Run a pure loop with an initialized immutable TLS scalar read and no live alias. | INV-L1 checks optimizer motion leaves the loop and TLS fast path preemptible. |
+| INV-R3 | Return through a nested task domain and `catch_unwind`, restoring the parent state to depth zero. | INV-L1 checks state restoration and subsequent polling after recovery. |
+| INV-R4 | Receive a signal during deferral, exit the outer section, then resume at the normal slow-path yield point. | INV-L3 checks the pending signal causes a yield after depth reaches zero. |
+| INV-R5 | Unwind through a supported runtime trampoline into `catch_unwind`, then verify depth zero and continue. | INV-L1 checks recovery and continued safe polling after trampoline unwind. |
+| INV-R6 | Suspend and resume a channel-driven Future on its pinned worker while no permit or guard spans `Pending`. | INV-L1 checks pure work between polls remains preemptible with handle drops. |
+| INV-T1 | Compare enabled-mode pure-loop preemption with off-mode output parity. | INV-L1 checks enabled loops retain progress while parity checks preserve off-mode behavior. |
+| INV-T2 | Rebuild a pure mutually recursive component incrementally and compare summaries and eligible poll points. | INV-L1 checks the stable summary still admits depth-zero progress. |
+
+## Exhaustive 110-Variant MIR and Compiler Syntax Coverage Table
+
+The tables enumerate every variant in the 13 compiler enums. StatementKind, Rvalue, TerminatorKind, CastKind, NonDivergingIntrinsic, UnwindAction, and ProjectionElem come from compiler/rustc_middle/src/mir/syntax.rs. InstanceKind and ShimKind come from compiler/rustc_middle/src/ty/instance.rs. ConstValue comes from compiler/rustc_middle/src/mir/consts.rs. GlobalAlloc comes from compiler/rustc_middle/src/mir/interpret/mod.rs. AggregateKind and Operand come from compiler/rustc_middle/src/mir/syntax.rs. “Propagate” means the analysis must carry control-flow, provenance, obligation, call, or unwind facts for that construct. “Hazardous” means the construct can introduce effects that require a deferral, poison, or explicit boundary decision. “Proven no-op” means the construct has no runtime effect relevant to preemption after its documented analysis role has been applied.
 
 ### StatementKind — 13 variants
 
@@ -447,6 +476,76 @@ The table enumerates every variant in the seven MIR syntax enums read from compi
 | Wrap | INV-C5 | Propagate base provenance and guard obligations across place wrappers. |
 | View | INV-C5 | Propagate base provenance and guard obligations across view-type field subsets. |
 
+### InstanceKind — 5 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| Item | INV-C3, INV-C5, INV-R1 | Analyze the callable body and compose its concrete summary. |
+| Intrinsic | INV-C4, INV-C5, INV-R1 | Classify intrinsic effects at the call site and defer when no verified treatment exists. |
+| LlvmIntrinsic | INV-C4, INV-C5, INV-R1 | Classify the lowered operation and admit only verified leaf effects. |
+| Virtual | INV-C3, INV-C5, INV-L2 | Substitute the vtable summary, defer unknown targets, and avoid false poisoning for proven owned payloads. |
+| Shim | INV-C3, INV-C5, INV-R1, INV-L2 | Apply the generated shim contract and verify its indirect-call decision against the summary. |
+
+### ShimKind — 15 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| VTable | INV-C3, INV-C5, INV-L2 | Preserve the virtual-call summary and emit no false DeferOnly or Poison decision for a proven safe target. |
+| Reify | INV-C3, INV-C5, INV-L2 | Preserve the callable target and reification reason through function-pointer use. |
+| FnPtr | INV-C3, INV-C5, INV-L2 | Compose the function-pointer call summary and its argument obligations. |
+| ClosureOnce | INV-C3, INV-C5, INV-R6 | Preserve closure capture provenance and the call summary. |
+| ConstructCoroutineInClosure | INV-M1, INV-M2, INV-S2, INV-C5, INV-R6 | Transfer capture origins and guard obligations into the constructed coroutine state. |
+| ThreadLocal | INV-M1, INV-M2, INV-R2, INV-C5 | Mark the returned reference as TLS-derived and retain its live alias obligation. |
+| FutureDropPoll | INV-S2, INV-C5, INV-R6 | Carry drop and guard obligations across each future poll boundary. |
+| DropGlue | INV-C1, INV-S2, INV-C5 | Apply actual destructor release effects across normal and unwind paths. |
+| Clone | INV-M1, INV-M3, INV-C5 | Preserve source provenance and model the concrete clone behavior. |
+| FnAddrAsPtr | INV-C3, INV-M3, INV-C5 | Preserve known callable identity and pointer origin. |
+| FnPtrFromPtr | INV-C3, INV-M3, INV-C5 | Preserve pointer origin and establish callable identity only from a proven source. |
+| FnStaticInstance | INV-C3, INV-C5 | Preserve the known static callable identity in its instance summary. |
+| FnStaticAsPtr | INV-C3, INV-M3, INV-C5 | Preserve the static callable identity through pointer conversion. |
+| AsyncDropGlueCtor | INV-C5, INV-R6, INV-S2 | Carry drop obligations into the generated async drop state. |
+| AsyncDropGlue | INV-C1, INV-C5, INV-R6, INV-S2 | Track destructor effects and obligations across coroutine suspension and cleanup. |
+
+### ConstValue — 4 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| Scalar | INV-C5, INV-M3 | Preserve scalar pointer provenance and callable identity when present. |
+| ZeroSized | INV-C5 | Treat as a value with no memory access or runtime preemption effect. |
+| Slice | INV-C5, INV-M3 | Follow the backing allocation and retain its relocation and pointer provenance. |
+| Indirect | INV-C5, INV-M3 | Follow the allocation and offset while preserving contained pointer provenance. |
+
+### GlobalAlloc — 5 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| Function | INV-C3, INV-C5 | Resolve the InstanceKind and compose its callable summary. |
+| VTable | INV-C3, INV-C5, INV-L2 | Preserve method summaries and require zero false DeferOnly or Poison decisions for safe entries. |
+| Static | INV-C5, INV-M1, INV-M3 | Establish the static root and distinguish immutable, mutable, and thread-local access. |
+| Memory | INV-C5, INV-M3 | Propagate allocation provenance through reads, relocations, and escapes. |
+| TypeId | INV-C5 | Treat the type identifier as a value without inventing a memory or call effect. |
+
+### AggregateKind — 7 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| Array | INV-C5, INV-M1, INV-M3, INV-S2 | Propagate each element's origin and live guard obligation. |
+| Tuple | INV-C5, INV-M1, INV-M3, INV-S2 | Preserve per-field provenance, aliases, and guard ownership. |
+| Adt | INV-C5, INV-M1, INV-M3, INV-S1, INV-S2 | Preserve variant and field identity, union active-field facts, and per-field obligations. |
+| Closure | INV-C5, INV-M1, INV-M2, INV-S2 | Transfer captured origins and obligations into closure state. |
+| Coroutine | INV-C5, INV-M1, INV-M2, INV-R6, INV-S2 | Preserve field-specific obligations across yield, resume, and drop. |
+| CoroutineClosure | INV-C5, INV-M1, INV-M2, INV-R6, INV-S2 | Preserve closure captures and their transfer into coroutine state. |
+| RawPtr | INV-C5, INV-M3 | Preserve data and metadata origins and mark unresolved pointers UnknownRaw. |
+
+### Operand — 4 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| Copy | INV-C5, INV-M1, INV-M3 | Propagate the place origin and retain obligations for live aliases. |
+| Move | INV-C1, INV-C5, INV-M1, INV-S2 | Transfer provenance and ownership, closing source obligations only after move and drop analysis. |
+| Constant | INV-C5, INV-M3 | Apply the matching ConstValue and GlobalAlloc treatment to its value and relocations. |
+| RuntimeChecks | INV-C5 | Propagate the compile-session check flag without adding an opaque call effect. |
+
 Phase B treats any arm that lacks an explicit row-level rule as a verifier failure. New variants require a table row, a concrete transfer or no-op justification, and a focused analysis assertion before the analysis match can be updated.
 
 ## Existing Test Coverage and Gap Map
@@ -488,3 +587,7 @@ These assumptions are irreducible in the present design and require independent 
 3. **Integer-obfuscated cross-channel lock tokens.** If lock ownership crosses channels as integers, pointers, hashes, or opaque foreign state, MIR may lose the relation between acquire and release. Such paths require conservative deferral or an explicit trusted summary. The design does not infer a hidden token protocol from integer equality alone.
 4. **Custom refcount latency conservatism.** Unknown custom reference-count destructors returned from acquire constructors may be treated as lock guards. This preserves safety while potentially extending deferral until a caller or destructor boundary proves release.
 5. **Deferred critical-section latency.** TLS borrow intervals, lock ownership intervals, unknown raw-pointer operations, FFI, inline assembly, and cleanup paths can defer preemption indefinitely if the operation itself does not return. Safety takes precedence over a bounded latency claim for these regions.
+6. **Linker ICF and COMDAT section isolation.** The compiler-to-linker handoff clears `unnamed_addr` on `__preempt_safe` and section-leaf symbols. Object-level inspection confirms that ICF and COMDAT handling keeps admitted sections isolated and their symbols distinct.
+7. **Dynamic loading.** Each `dlopen`-loaded `cdylib` or `dylib` registers its `PcFilter` before execution can be preempted. Lazy PLT binding remains outside admitted safe PCs, and signal-handler symbols bind eagerly.
+8. **Extended thread-local CPU control state.** The platform capture contract preserves `FPCR` and `MXCSR` rounding and exception modes, ARM SVE and SME state, and x86 AVX-512 opmask and AMX tile state whenever those features are enabled.
+9. **Cross-thread cancellation.** `Drop` for a detached hard-suspended stack runs on its creating worker after safe same-thread resumption. Cancellation from another thread is queued to that worker or rejected until the stack can be resumed safely.

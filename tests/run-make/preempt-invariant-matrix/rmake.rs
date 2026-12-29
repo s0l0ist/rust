@@ -89,8 +89,8 @@ fn run_runtime_cell(mode: &str, opt: &str) -> usize {
         count += 1;
     }
     assert!(
-        count >= 41,
-        "expected at least 41 runtime cases for {mode}-O{opt}, saw {count}"
+        count >= 48,
+        "expected at least 48 runtime cases for {mode}-O{opt}, saw {count}"
     );
     count
 }
@@ -210,7 +210,8 @@ fn check_codegen_cell(mode: &str) {
     );
 
     // INV-L2: neither cold-poison DirtyStream nor run_scoped ScopedStream emits a false
-    // `reify_preempt_poison` vtable shim in LLVM IR or compiled object symbols.
+    // `reify_preempt_poison` or `reify_preempt` (DeferOnly) vtable shim in LLVM IR
+    // or compiled object symbols.
     let _ = extract_ir_function(&ir, "matrix_make_stream");
     let _ = extract_ir_function(&ir, "matrix_make_scoped_stream");
     assert!(
@@ -222,13 +223,42 @@ fn check_codegen_cell(mode: &str) {
         "ScopedStream vtable missing ({mode})"
     );
     for line in ir.lines().chain(nm.lines()) {
-        if line.contains("reify_preempt_poison")
+        if (line.contains("reify_preempt_poison")
+            || line.contains("reify-shim-preempt")
+            || line.contains("reify_preempt"))
             && (line.contains("DirtyStream")
                 || line.contains("ScopedStream")
                 || line.contains("poll_batch"))
         {
-            panic!("false vtable poison shim emitted ({mode}): {line}");
+            panic!("false vtable preempt shim emitted ({mode}): {line}");
         }
+    }
+
+    // INV-R1 (Linker ICF / unnamed_addr): safe-section and section-leaf symbols must
+    // clear `unnamed_addr` / `local_unnamed_addr` and remain in distinct sections from
+    // identical-body uninstrumented functions.
+    let icf_safe = extract_ir_function(&ir, "matrix_icf_safe_body");
+    let icf_uninst = extract_ir_function(&ir, "matrix_icf_uninstrumented_body");
+    assert!(
+        has_safe_section(ir_header(icf_safe)),
+        "matrix_icf_safe_body ({mode}) must live in the safe section:\n{}",
+        ir_header(icf_safe)
+    );
+    assert!(
+        !has_safe_section(ir_header(icf_uninst)),
+        "matrix_icf_uninstrumented_body ({mode}) must remain outside the safe section:\n{}",
+        ir_header(icf_uninst)
+    );
+    for (label, func_ir) in [
+        ("matrix_pure_compute_loop", extract_ir_function(&ir, "matrix_pure_compute_loop")),
+        ("matrix_icf_safe_body", icf_safe),
+        ("matrix_non_calling_deferred_leaf", leaf),
+    ] {
+        let hdr = ir_header(func_ir);
+        assert!(
+            !hdr.contains("unnamed_addr"),
+            "{label} ({mode}) kept unnamed_addr (vulnerable to linker ICF across sections):\n{hdr}"
+        );
     }
 }
 
@@ -239,7 +269,7 @@ fn main() {
             total_runtime += run_runtime_cell(mode, opt);
         }
     }
-    assert!(total_runtime >= 328, "unexpected runtime check count: {total_runtime}");
+    assert!(total_runtime >= 384, "unexpected runtime check count: {total_runtime}");
 
     for mode in ["hybrid", "async"] {
         check_codegen_cell(mode);

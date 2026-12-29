@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::sync::preempt::{check_poll_boundary_depth, clear_poison, depth, DeferGuard};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -864,6 +864,13 @@ const CASES: &[Case] = &[
     ("baseline", "Phase-C", "INV-L1", "trampoline-run-scoped-return-flow", l1_trampoline_run_scoped_return_flow),
     ("baseline", "Phase-C", "INV-L1", "channel-drop-handle-loop-preemptible", l1_channel_drop_handle_loop_stays_preemptible),
     ("baseline", "Phase-C", "INV-L1", "async-coroutine-mpsc-loop-preemptible", l1_async_coroutine_mpsc_loop_stays_preemptible),
+    ("target", "Phase-B", "INV-S2", "projected-mut-outparam-guard-and-tls", s2_projected_mut_outparam_guard_and_tls),
+    ("target", "Phase-B", "INV-M1", "compound-const-static-mut-and-fnptr", m1_compound_const_static_mut_and_fnptr),
+    ("target", "Phase-B", "INV-C3", "shim-kind-dyn-closure-coroutine-clone-fnptr", c3_shim_kind_dyn_closure_coroutine_clone_fnptr),
+    ("target", "Phase-B", "INV-C3", "async-closure-coroutine-upvar-and-vtable", c3_async_closure_coroutine_upvar_and_vtable),
+    ("target", "Phase-B", "INV-C1", "catch-unwind-inside-deferred-region", c1_catch_unwind_inside_deferred_region),
+    ("target", "Phase-C", "INV-L1", "oncelock-lazylock-loop-preemptible", l1_oncelock_lazylock_loop_preemptible),
+    ("target", "Phase-C", "INV-L1", "pure-mutual-recursion-converges-preemptible", l1_pure_mutual_recursion_converges_preemptible),
 ];
 
 fn main() {
@@ -1045,6 +1052,424 @@ fn l1_async_coroutine_mpsc_loop_stays_preemptible() {
     assert_eq!(
         max_depth, 0,
         "async coroutine channel loop must stay at depth 0 during CPU work"
+    );
+    expect_clean();
+}
+
+// ---------------------------------------------------------------------------
+// Holistic Wave-0 expansion cases (projected out-params, compound constants,
+// uncovered ShimKind/Closure/Coroutine vtables, async closures, catch_unwind,
+// OnceLock/LazyLock liveness, and pure mutual recursion SCC convergence).
+// ---------------------------------------------------------------------------
+
+struct ProjectedHolder<'a> {
+    tag: u64,
+    slot: Option<MyMutexGuard<'a, u64>>,
+    tls_slot: Option<*const Cell<u64>>,
+}
+
+#[inline(never)]
+fn write_guard_into_slot<'a>(out: &mut Option<MyMutexGuard<'a, u64>>, lock: &'a MyMutex<u64>) {
+    *out = Some(lock.lock());
+}
+
+#[inline(never)]
+fn write_tls_into_slot(out: &mut Option<*const Cell<u64>>) {
+    *out = Some(TLS_CELL.with(|cell| cell as *const Cell<u64>));
+}
+
+#[inline(never)]
+fn fill_guard_via_holder_ref<'a>(holder: &mut ProjectedHolder<'a>, lock: &'a MyMutex<u64>) {
+    write_guard_into_slot(&mut holder.slot, lock);
+}
+
+#[inline(never)]
+fn fill_tls_via_holder_ref(holder: &mut ProjectedHolder<'_>) {
+    write_tls_into_slot(&mut holder.tls_slot);
+}
+
+#[inline(never)]
+fn probe_depth_unrelated(seed: u64) -> (u64, usize) {
+    (seed.wrapping_mul(3).wrapping_add(1), depth())
+}
+
+struct YieldOnce(bool);
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            Poll::Pending
+        }
+    }
+}
+
+#[inline(never)]
+fn s2_projected_mut_outparam_guard_and_tls() {
+    let lock = MyMutex::new(10_u64);
+    {
+        let mut holder = ProjectedHolder { tag: 1, slot: None, tls_slot: None };
+        write_guard_into_slot(&mut holder.slot, &lock);
+        let (_, observed) = probe_depth_unrelated(holder.tag);
+        if deferred() {
+            assert!(observed > 0, "direct &mut holder.slot guard write must defer caller");
+        }
+        drop(holder);
+        expect_clean();
+    }
+    {
+        let mut holder = ProjectedHolder { tag: 2, slot: None, tls_slot: None };
+        write_tls_into_slot(&mut holder.tls_slot);
+        let (_, observed) = probe_depth_unrelated(holder.tag);
+        if deferred() {
+            assert!(observed > 0, "direct &mut holder.tls_slot write must defer caller");
+        }
+        let _ = std::hint::black_box(holder.tls_slot);
+        drop(holder);
+        expect_clean();
+    }
+    {
+        let mut holder = ProjectedHolder { tag: 3, slot: None, tls_slot: None };
+        fill_guard_via_holder_ref(&mut holder, &lock);
+        let (_, observed) = probe_depth_unrelated(holder.tag);
+        if deferred() {
+            assert!(observed > 0, "nested &mut (*holder).slot guard write must defer caller");
+        }
+        drop(holder);
+        expect_clean();
+    }
+    {
+        let mut holder = ProjectedHolder { tag: 4, slot: None, tls_slot: None };
+        fill_tls_via_holder_ref(&mut holder);
+        let (_, observed) = probe_depth_unrelated(holder.tag);
+        if deferred() {
+            assert!(observed > 0, "nested &mut (*holder).tls_slot write must defer caller");
+        }
+        let _ = std::hint::black_box(holder.tls_slot);
+        drop(holder);
+        expect_clean();
+    }
+    {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(async {
+            let mut holder = ProjectedHolder { tag: 5, slot: None, tls_slot: None };
+            write_guard_into_slot(&mut holder.slot, &lock);
+            YieldOnce(false).await;
+            let (_, observed) = probe_depth_unrelated(holder.tag);
+            drop(holder);
+            observed
+        });
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        let (_, between_polls) = probe_depth_unrelated(6);
+        if deferred() {
+            assert!(
+                between_polls > 0,
+                "coroutine holding guard written via &mut holder.slot must defer across Pending"
+            );
+        }
+        let Poll::Ready(after_yield) = fut.as_mut().poll(&mut cx) else {
+            panic!("expected second poll to complete");
+        };
+        if deferred() {
+            assert!(after_yield > 0, "coroutine must remain deferred until projected guard drops");
+        }
+        drop(fut);
+        expect_clean();
+    }
+}
+
+struct SendTlsPtr(*const Cell<u64>);
+unsafe impl Send for SendTlsPtr {}
+
+struct ConstStaticHolder {
+    ptr: *mut u64,
+    tag: u64,
+}
+unsafe impl Sync for ConstStaticHolder {}
+
+static mut COMPOUND_CONST_STATIC: u64 = 99;
+const INDIRECT_STATIC_HOLDER: ConstStaticHolder = ConstStaticHolder {
+    ptr: ptr::addr_of_mut!(COMPOUND_CONST_STATIC),
+    tag: 7,
+};
+const SLICE_STATIC_HOLDER: &[*mut u64] = &[ptr::addr_of_mut!(COMPOUND_CONST_STATIC)];
+
+#[inline(never)]
+fn make_send_tls_ptr() -> SendTlsPtr {
+    SendTlsPtr(TLS_CELL.with(|cell| cell as *const Cell<u64>))
+}
+
+struct ConstFnTable {
+    tag: u64,
+    func: fn() -> SendTlsPtr,
+}
+const INDIRECT_FN_TABLE: ConstFnTable = ConstFnTable { tag: 9, func: make_send_tls_ptr };
+
+#[inline(never)]
+fn observe_const_static_ptr(p: *mut u64, delta: u64) -> (u64, usize) {
+    let observed = depth();
+    unsafe {
+        *p = (*p).wrapping_add(delta);
+        (*p, observed)
+    }
+}
+
+#[inline(never)]
+fn touch_indirect_const_static() -> (u64, usize) {
+    let holder = INDIRECT_STATIC_HOLDER;
+    let p = holder.ptr;
+    observe_const_static_ptr(p, holder.tag)
+}
+
+#[inline(never)]
+fn touch_slice_const_static(idx: usize) -> (u64, usize) {
+    let slice = SLICE_STATIC_HOLDER;
+    let p = slice[idx];
+    observe_const_static_ptr(p, 3)
+}
+
+fn m1_compound_const_static_mut_and_fnptr() {
+    let (v1, d1) = touch_indirect_const_static();
+    let _ = std::hint::black_box(v1);
+    if deferred() {
+        assert!(d1 > 0, "ConstValue::Indirect holding static mut pointer must defer");
+    }
+    expect_clean();
+
+    let (v2, d2) = touch_slice_const_static(std::hint::black_box(0));
+    let _ = std::hint::black_box(v2);
+    if deferred() {
+        assert!(d2 > 0, "ConstValue::Slice holding static mut pointer must defer");
+    }
+    expect_clean();
+
+    let table = std::hint::black_box(INDIRECT_FN_TABLE);
+    let leaked = (table.func)();
+    let _ = std::hint::black_box((table.tag, leaked.0));
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+}
+
+struct ClonedTls(SendTlsPtr);
+impl Clone for ClonedTls {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        ClonedTls(make_send_tls_ptr())
+    }
+}
+
+#[inline(never)]
+fn call_dyn_fn_send_tls(f: &dyn Fn() -> SendTlsPtr) -> SendTlsPtr {
+    f()
+}
+
+#[inline(never)]
+fn poll_dyn_future_send_tls<'a>(
+    mut fut: Pin<Box<dyn Future<Output = SendTlsPtr> + 'a>>,
+) -> SendTlsPtr {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => panic!("unexpected Pending"),
+    }
+}
+
+#[inline(never)]
+fn invoke_async_fn_once<F: AsyncFnOnce() -> SendTlsPtr>(f: F) -> SendTlsPtr {
+    poll_dyn_future_send_tls(Box::pin(f()))
+}
+
+#[inline(never)]
+fn call_dyn_fn_once_fnptr(f: Box<dyn FnOnce() -> SendTlsPtr>) -> SendTlsPtr {
+    f()
+}
+
+fn c3_shim_kind_dyn_closure_coroutine_clone_fnptr() {
+    // 1. VtblEntry::Method(InstanceKind::Item(DefKind::Closure))
+    let seed = std::hint::black_box(1_u64);
+    let closure = move || {
+        let p = make_send_tls_ptr();
+        let _ = std::hint::black_box(seed);
+        p
+    };
+    let leaked1 = call_dyn_fn_send_tls(&closure);
+    let _ = std::hint::black_box(leaked1.0);
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+
+    // 2. VtblEntry::Method(InstanceKind::Item(coroutine DefId))
+    let leaked2 = poll_dyn_future_send_tls(Box::pin(async move {
+        let _ = std::hint::black_box(seed);
+        make_send_tls_ptr()
+    }));
+    let _ = std::hint::black_box(leaked2.0);
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+
+    // 3. ShimKind::FnPtr (`<fn() as FnOnce>::call_once` in vtable)
+    let fp: fn() -> SendTlsPtr = make_send_tls_ptr;
+    let leaked3 = call_dyn_fn_once_fnptr(Box::new(fp));
+    let _ = std::hint::black_box(leaked3.0);
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+
+    // 4. ShimKind::Clone (reified `<closure as Clone>::clone` fn pointer)
+    let payload = ClonedTls(SendTlsPtr(ptr::null()));
+    let cloneable = move || {
+        let _ = &payload;
+        payload.0.0 as usize
+    };
+    let clone_fn: fn(&_) -> _ = std::hint::black_box(Clone::clone);
+    let cloned = clone_fn(&cloneable);
+    let _ = std::hint::black_box(cloned());
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+}
+
+fn c3_async_closure_coroutine_upvar_and_vtable() {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // 1. Direct async closure (`AggregateKind::CoroutineClosure`) capturing &mut Option<guard>
+    let lock = MyMutex::new(55_u64);
+    let mut guard_slot: Option<MyMutexGuard<'_, u64>> = None;
+    let mut fill_async = async || {
+        guard_slot = Some(lock.lock());
+    };
+    {
+        let mut fut = std::pin::pin!(fill_async());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+    let (_, observed) = probe_depth_unrelated(77);
+    if deferred() {
+        assert!(observed > 0, "async closure storing guard into captured &mut must defer caller");
+    }
+    drop(guard_slot);
+    expect_clean();
+
+    // 2. Async closure coerced via `ConstructCoroutineInClosure` + `dyn Future` vtable
+    let seed = std::hint::black_box(3_u64);
+    let make_fut = async move || {
+        let _ = std::hint::black_box(seed);
+        make_send_tls_ptr()
+    };
+    let leaked = invoke_async_fn_once(make_fut);
+    let _ = std::hint::black_box(leaked.0);
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+}
+
+struct UnwindDepthProbe<'a>(&'a AtomicUsize);
+impl Drop for UnwindDepthProbe<'_> {
+    fn drop(&mut self) {
+        self.0.store(depth(), Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+fn panic_inside_lock_and_tls(lock: &MyMutex<u64>, probe_depth: &AtomicUsize) {
+    let _guard = lock.lock();
+    TLS_CELL.with(|cell| {
+        let _probe = UnwindDepthProbe(probe_depth);
+        cell.set(cell.get().wrapping_add(1));
+        panic!("expected unwind inside deferred region");
+    });
+}
+
+fn c1_catch_unwind_inside_deferred_region() {
+    let lock = MyMutex::new(1_u64);
+    let probe_depth = AtomicUsize::new(0);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        panic_inside_lock_and_tls(&lock, &probe_depth);
+    }));
+    assert!(caught.is_err(), "expected panic to be caught");
+    if deferred() {
+        assert!(
+            probe_depth.load(Ordering::Relaxed) > 0,
+            "deferral must stay active during unwind cleanup inside deferred region"
+        );
+    }
+    expect_clean();
+    let (_, post_depth) = sim_compute_cpu_work(32, 9);
+    assert_eq!(post_depth, 0, "pure work after catch_unwind must run at depth 0");
+}
+
+static INIT_ONCE_VAL: OnceLock<u64> = OnceLock::new();
+static INIT_LAZY_VAL: LazyLock<u64> = LazyLock::new(|| 42);
+
+#[inline(never)]
+fn run_oncelock_lazylock_loop(iters: u64) -> (u64, usize) {
+    let mut acc = 1_u64;
+    let mut max_depth = 0_usize;
+    for i in 0..iters {
+        let a = INIT_ONCE_VAL.get().copied().unwrap_or(0);
+        let b = *INIT_LAZY_VAL;
+        let (next, d) = sim_compute_cpu_work(32, acc ^ a ^ b ^ i);
+        acc = next;
+        max_depth = max_depth.max(d);
+    }
+    (acc, max_depth)
+}
+
+fn l1_oncelock_lazylock_loop_preemptible() {
+    let _ = INIT_ONCE_VAL.get_or_init(|| 13);
+    let _ = *INIT_LAZY_VAL;
+    let (acc, max_depth) = run_oncelock_lazylock_loop(16);
+    let _ = std::hint::black_box(acc);
+    assert_eq!(
+        max_depth, 0,
+        "OnceLock::get and LazyLock::deref loop must stay at depth 0 during CPU work"
+    );
+    expect_clean();
+}
+
+macro_rules! define_pure_scc_ring {
+    ($($name:ident => $next:ident),+ $(,)?) => {
+        $(
+            #[inline(never)]
+            fn $name(steps: usize, acc: u64, max_depth: &mut usize) -> u64 {
+                *max_depth = (*max_depth).max(depth());
+                let next_acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(steps as u64 | 1);
+                if steps == 0 {
+                    next_acc
+                } else {
+                    $next(steps - 1, next_acc, max_depth)
+                }
+            }
+        )+
+    };
+}
+
+define_pure_scc_ring!(
+    pure_scc_0 => pure_scc_1,
+    pure_scc_1 => pure_scc_2,
+    pure_scc_2 => pure_scc_3,
+    pure_scc_3 => pure_scc_4,
+    pure_scc_4 => pure_scc_5,
+    pure_scc_5 => pure_scc_6,
+    pure_scc_6 => pure_scc_7,
+    pure_scc_7 => pure_scc_8,
+    pure_scc_8 => pure_scc_9,
+    pure_scc_9 => pure_scc_0,
+);
+
+fn l1_pure_mutual_recursion_converges_preemptible() {
+    let mut max_depth = 0_usize;
+    let acc = pure_scc_0(25, 7, &mut max_depth);
+    let _ = std::hint::black_box(acc);
+    assert_eq!(
+        max_depth, 0,
+        "10-node pure mutually recursive SCC must converge to Preemptible at depth 0"
     );
     expect_clean();
 }

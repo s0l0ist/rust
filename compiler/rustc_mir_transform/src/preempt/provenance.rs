@@ -123,17 +123,15 @@ struct HazardConstantScan<'tcx> {
 impl<'tcx> Visitor<'tcx> for HazardConstantScan<'tcx> {
     fn visit_const_operand(&mut self, constant: &ConstOperand<'tcx>, location: Location) {
         let ty = constant.const_.ty();
-        let static_reference = constant_global_static_target(self.tcx, constant)
+        let static_reference = super::domains::constant_has_global_static(self.tcx, constant)
+            || constant_global_static_target(self.tcx, constant)
             .is_some_and(|(def_id, _)| {
                 matches!(self.tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { .. })
             }) || matches!(constant.const_, Const::Unevaluated(value, _) if matches!(
                 self.tcx.def_kind(value.def), rustc_hir::def::DefKind::Static { .. }
             ));
-        let tls_reference = constant_global_static_target(self.tcx, constant)
-            .is_some_and(|(def_id, _)| {
-                matches!(self.tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { .. })
-                    && self.tcx.is_thread_local_static(def_id)
-            });
+        let tls_reference =
+            super::domains::constant_is_thread_local_static(self.tcx, self.env, constant);
         let non_guard_free_zst = !ty.is_preempt_guard_free(self.tcx, self.env)
             && self.tcx.layout_of(self.env.as_query_input(ty)).is_ok_and(|layout| layout.is_zst());
         self.found |= static_reference || tls_reference || non_guard_free_zst;
@@ -250,7 +248,17 @@ pub(super) fn try_fast_path_summary<'tcx>(
                             }
                         }
                     }
-                    _ => {}
+                    Rvalue::Use(..)
+                    | Rvalue::Repeat(..)
+                    | Rvalue::Ref(..)
+                    | Rvalue::RawPtr(..)
+                    | Rvalue::Cast(..)
+                    | Rvalue::BinaryOp(..)
+                    | Rvalue::UnaryOp(..)
+                    | Rvalue::Discriminant(..)
+                    | Rvalue::CopyForDeref(..)
+                    | Rvalue::WrapUnsafeBinder(..)
+                    | Rvalue::Reborrow(..) => {}
                 }
             }
             constants.visit_statement(statement, Location { block: bb, statement_index: stmt_idx });
@@ -832,7 +840,10 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
         {
             flow.any_obligation = true;
         }
-        if matches!(body.basic_blocks[bb].terminator.kind, TerminatorKind::Return) {
+        if matches!(
+            body.basic_blocks[bb].terminator.kind,
+            TerminatorKind::Return | TerminatorKind::TailCall { .. }
+        ) {
             if let Some(&(_, origin)) =
                 flow.block_origin_out[bb].iter().find(|&&(local, _)| local == RETURN_PLACE)
             {
@@ -1081,7 +1092,10 @@ fn flow_rvalue_has_guard<'tcx>(
         | Rvalue::CopyForDeref(place) => {
             flow_place_has_guard(tcx, env, instance, body, *place, fields, summaries, state, analysis)
         }
-        _ => false,
+        Rvalue::ThreadLocalRef(_)
+        | Rvalue::BinaryOp(..)
+        | Rvalue::UnaryOp(..)
+        | Rvalue::Discriminant(..) => false,
     }
 }
 
@@ -1136,7 +1150,11 @@ fn flow_rvalue_origin<'tcx>(
                     operand_origin(operand).max(PointerOrigin::UnknownRaw)
                 }
             }
-            _ => PointerOrigin::SafePrivate,
+            CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat
+            | CastKind::Subtype => PointerOrigin::SafePrivate,
         },
         Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
             let base = flow_place_origin(body, *place, fields, state);
@@ -1167,7 +1185,7 @@ fn flow_rvalue_origin<'tcx>(
         Rvalue::BinaryOp(_, operands) => {
             operand_origin(&operands.0).max(operand_origin(&operands.1))
         }
-        _ => PointerOrigin::SafePrivate,
+        Rvalue::UnaryOp(..) | Rvalue::Discriminant(..) => PointerOrigin::SafePrivate,
     }
 }
 
@@ -1227,20 +1245,25 @@ pub(super) fn transfer_assignment<'tcx>(
     let mut changed = false;
     match rvalue {
         Rvalue::Ref(_, _, place) | Rvalue::Reborrow(_, _, place) | Rvalue::RawPtr(_, place) => {
-            if place.projection.is_empty() {
-                changed |=
-                    state.mut_ref_targets[dst.local].insert(place.local, body.local_decls.len());
-            } else if place.projection.len() == 1
-                && matches!(place.projection[0], ProjectionElem::Deref)
-            {
+            if place.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref)) {
                 let targets = state.mut_ref_targets[place.local].clone();
                 changed |=
                     state.mut_ref_targets[dst.local].extend_from(&targets, body.local_decls.len());
+                if targets.is_empty()
+                    && ty_is_mut_outparam_carrier(tcx, body.local_decls[place.local].ty)
+                {
+                    changed |= state.mut_ref_targets[dst.local]
+                        .insert(place.local, body.local_decls.len());
+                }
+            } else {
+                changed |=
+                    state.mut_ref_targets[dst.local].insert(place.local, body.local_decls.len());
             }
         }
         Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
             if let Some(place) = op.place() && dst.local != place.local {
                 let place_ty = body.local_decls[place.local].ty;
+                let dst_local_ty = body.local_decls[dst.local].ty;
                 let is_pin_field_zero = matches!(
                     place.projection.as_slice(),
                     [ProjectionElem::Field(field, _)] if field.index() == 0
@@ -1248,11 +1271,28 @@ pub(super) fn transfer_assignment<'tcx>(
                     place_ty.kind(),
                     ty::Adt(adt, _) if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin)
                 );
-                if place.projection.is_empty() || is_pin_field_zero {
+                let dst_is_ptr_wrapper = matches!(
+                    dst_local_ty.kind(),
+                    ty::Ref(..) | ty::RawPtr(..)
+                ) || ptr_like_pointee(tcx, dst_local_ty, 0).is_some()
+                    || matches!(
+                        dst_local_ty.kind(),
+                        ty::Adt(adt, _) if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin)
+                    )
+                    || (dst_local_ty
+                        .preempt_ty_props(tcx)
+                        .contains(rustc_middle::middle::preempt::PreemptTyProps::CONTAINS_PTR_OR_REF)
+                        && !matches!(place_ty.kind(), ty::Ref(..) | ty::RawPtr(..)));
+                let source_owns_boxed_or_pinned = place_ty.is_box()
+                    || matches!(
+                        place_ty.kind(),
+                        ty::Adt(adt, _) if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin)
+                    );
+                if place.projection.is_empty() || is_pin_field_zero || dst_is_ptr_wrapper {
                     let targets = state.mut_ref_targets[place.local].clone();
                     changed |= state.mut_ref_targets[dst.local]
                         .extend_from(&targets, body.local_decls.len());
-                    if place.projection.is_empty()
+                    if (place.projection.is_empty() || is_pin_field_zero)
                         && (matches!(
                             place_ty.kind(),
                             ty::RawPtr(_, ty::Mutability::Mut)
@@ -1263,6 +1303,16 @@ pub(super) fn transfer_assignment<'tcx>(
                                 if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin)
                                     && ty_is_mut_outparam_carrier(tcx, place_ty)
                         ))
+                    {
+                        changed |= state.mut_ref_targets[dst.local]
+                            .insert(place.local, body.local_decls.len());
+                    } else if targets.is_empty()
+                        && dst_is_ptr_wrapper
+                        && source_owns_boxed_or_pinned
+                        && !place
+                            .projection
+                            .iter()
+                            .any(|elem| matches!(elem, ProjectionElem::Deref))
                     {
                         changed |= state.mut_ref_targets[dst.local]
                             .insert(place.local, body.local_decls.len());
@@ -1281,79 +1331,136 @@ pub(super) fn transfer_assignment<'tcx>(
             }
         }
         Rvalue::Aggregate(kind, operands) => {
-            if matches!(**kind, AggregateKind::Closure(..) | AggregateKind::Coroutine(..)) {
-                let mut captures = Vec::new();
-                for operand in operands {
-                    if let Some(place) = operand.place() {
-                        if !captures.contains(&place.local) {
-                            captures.push(place.local);
+            match &**kind {
+                AggregateKind::Closure(..)
+                | AggregateKind::Coroutine(..)
+                | AggregateKind::CoroutineClosure(..) => {
+                    let mut captures = Vec::new();
+                    for operand in operands {
+                        if let Some(place) = operand.place() {
+                            if !captures.contains(&place.local) {
+                                captures.push(place.local);
+                            }
+                            let targets = state.mut_ref_targets[place.local].clone();
+                            targets.for_each(|target| {
+                                if !captures.contains(&target) {
+                                    captures.push(target);
+                                }
+                            });
+                            for &upvar in &state.closure_upvars[place.local] {
+                                if !captures.contains(&upvar) {
+                                    captures.push(upvar);
+                                }
+                            }
                         }
+                    }
+                    let dst_upvars = &mut state.closure_upvars[dst.local];
+                    for capture in captures {
+                        if !dst_upvars.contains(&capture) {
+                            changed = true;
+                            dst_upvars.push(capture);
+                        }
+                    }
+                }
+                AggregateKind::Adt(def_id, ..)
+                    if tcx.is_lang_item(*def_id, rustc_attr_ir::LangItem::Pin) =>
+                {
+                    if let Some(place) = operands.raw.first().and_then(|operand| operand.place()) {
                         let targets = state.mut_ref_targets[place.local].clone();
+                        changed |= state.mut_ref_targets[dst.local]
+                            .extend_from(&targets, body.local_decls.len());
+                        if ty_is_mut_outparam_carrier(tcx, body.local_decls[place.local].ty) {
+                            changed |= state.mut_ref_targets[dst.local]
+                                .insert(place.local, body.local_decls.len());
+                        }
+                        let mut propagated_upvars = SmallVec::<[Local; 8]>::new();
+                        propagated_upvars.extend(state.closure_upvars[place.local].iter().copied());
                         targets.for_each(|target| {
-                            if !captures.contains(&target) {
-                                captures.push(target);
+                            if !propagated_upvars.contains(&target) {
+                                propagated_upvars.push(target);
                             }
+                            propagated_upvars.extend(state.closure_upvars[target].iter().copied());
                         });
-                        for &upvar in &state.closure_upvars[place.local] {
-                            if !captures.contains(&upvar) {
-                                captures.push(upvar);
+                        let dst_upvars = &mut state.closure_upvars[dst.local];
+                        for upvar in propagated_upvars {
+                            if !dst_upvars.contains(&upvar) {
+                                changed = true;
+                                dst_upvars.push(upvar);
                             }
                         }
                     }
                 }
-                let dst_upvars = &mut state.closure_upvars[dst.local];
-                for capture in captures {
-                    if !dst_upvars.contains(&capture) {
-                        changed = true;
-                        dst_upvars.push(capture);
-                    }
-                }
-            } else if let AggregateKind::Adt(def_id, ..) = **kind
-                && tcx.is_lang_item(def_id, rustc_attr_ir::LangItem::Pin)
-            {
-                if let Some(place) = operands.raw.first().and_then(|operand| operand.place()) {
-                    let targets = state.mut_ref_targets[place.local].clone();
-                    changed |= state.mut_ref_targets[dst.local]
-                        .extend_from(&targets, body.local_decls.len());
-                    if ty_is_mut_outparam_carrier(tcx, body.local_decls[place.local].ty) {
-                        changed |= state.mut_ref_targets[dst.local]
-                            .insert(place.local, body.local_decls.len());
-                    }
-                }
-            } else if let AggregateKind::Adt(def_id, ..) = **kind
-                && tcx.is_lang_item(def_id, rustc_attr_ir::LangItem::ManuallyDrop)
-            {
-                for operand in operands {
-                    let suppresses_guard_drop = operand_needs_drop(tcx, env, body, operand, state)
-                        && (!operand_is_preempt_guard_free(tcx, env, body, operand, state)
-                            || flow_operand_has_guard(
+                AggregateKind::Adt(def_id, ..)
+                    if tcx.is_lang_item(*def_id, rustc_attr_ir::LangItem::ManuallyDrop) =>
+                {
+                    for operand in operands {
+                        let suppresses_guard_drop =
+                            operand_needs_drop(tcx, env, body, operand, state)
+                                && (!operand_is_preempt_guard_free(tcx, env, body, operand, state)
+                                || flow_operand_has_guard(
+                                    tcx,
+                                    env,
+                                    instance,
+                                    body,
+                                    operand,
+                                    &analysis.current_guard_fields,
+                                    summaries,
+                                    state,
+                                    &DropReleaseCache::new(&analysis.drop_release_cache),
+                                ));
+                        if suppresses_guard_drop
+                            || flow_operand_origin(
                                 tcx,
                                 env,
-                                instance,
                                 body,
                                 operand,
                                 &analysis.current_guard_fields,
-                                summaries,
                                 state,
-                                &DropReleaseCache::new(&analysis.drop_release_cache),
-                            ));
-                    if suppresses_guard_drop
-                        || flow_operand_origin(
-                            tcx,
-                            env,
-                            body,
-                            operand,
-                            &analysis.current_guard_fields,
-                            state,
-                        ) == PointerOrigin::Tls
-                    {
-                        analysis.poison.insert(bb);
-                        mark_local!(analysis, bb, DeferralCauseKind::IndefiniteEscalation, span);
+                            ) == PointerOrigin::Tls
+                        {
+                            analysis.poison.insert(bb);
+                            mark_local!(
+                                analysis,
+                                bb,
+                                DeferralCauseKind::IndefiniteEscalation,
+                                span,
+                            );
+                        }
                     }
                 }
+                AggregateKind::Adt(..)
+                | AggregateKind::Array(..)
+                | AggregateKind::Tuple => {
+                    let mut propagated_upvars = SmallVec::<[Local; 8]>::new();
+                    for operand in operands {
+                        if let Some(place) = operand.place() {
+                            for &upvar in &state.closure_upvars[place.local] {
+                                if !propagated_upvars.contains(&upvar) {
+                                    propagated_upvars.push(upvar);
+                                }
+                            }
+                        }
+                    }
+                    if !propagated_upvars.is_empty() {
+                        let dst_upvars = &mut state.closure_upvars[dst.local];
+                        for upvar in propagated_upvars {
+                            if !dst_upvars.contains(&upvar) {
+                                changed = true;
+                                dst_upvars.push(upvar);
+                            }
+                        }
+                    }
+                }
+                AggregateKind::RawPtr(..) => {}
             }
         }
-        _ => {}
+        Rvalue::Repeat(..)
+        | Rvalue::ThreadLocalRef(..)
+        | Rvalue::BinaryOp(..)
+        | Rvalue::UnaryOp(..)
+        | Rvalue::Discriminant(..)
+        | Rvalue::CopyForDeref(..)
+        | Rvalue::WrapUnsafeBinder(..) => {}
     }
 
     if matches!(rvalue, Rvalue::ThreadLocalRef(_)) {
@@ -1370,7 +1477,13 @@ pub(super) fn transfer_assignment<'tcx>(
             Rvalue::Use(operand, _) | Rvalue::Cast(_, operand, _) => {
                 operand.place().is_some_and(|place| state.arg_ref_locals.contains(place.local))
             }
-            _ => false,
+            Rvalue::Repeat(..)
+            | Rvalue::ThreadLocalRef(..)
+            | Rvalue::BinaryOp(..)
+            | Rvalue::UnaryOp(..)
+            | Rvalue::Discriminant(..)
+            | Rvalue::Aggregate(..)
+            | Rvalue::WrapUnsafeBinder(..) => false,
         };
         if source_is_ref && state.arg_ref_locals.insert(dst.local) {
             changed = true;
@@ -1382,15 +1495,26 @@ pub(super) fn transfer_assignment<'tcx>(
                 state.arg_ref_locals.contains(place.local)
                     || state.arg_raw_ptr.contains(place.local)
             }
-            Rvalue::Cast(
-                CastKind::PtrToPtr | CastKind::PointerCoercion(..) | CastKind::Transmute,
-                op,
-                _,
-            ) => {
-                (matches!(dst_ty.kind(), ty::RawPtr(..))
-                    && op.place().is_some_and(|place| state.arg_ref_locals.contains(place.local)))
-                    || op.place().is_some_and(|place| state.arg_raw_ptr.contains(place.local))
-            }
+            Rvalue::Cast(kind, op, _) => match kind {
+                CastKind::PtrToPtr | CastKind::PointerCoercion(..) | CastKind::Transmute => {
+                    (matches!(dst_ty.kind(), ty::RawPtr(..))
+                        && op
+                            .place()
+                            .is_some_and(|place| state.arg_ref_locals.contains(place.local)))
+                        || op
+                            .place()
+                            .is_some_and(|place| state.arg_raw_ptr.contains(place.local))
+                }
+                CastKind::PointerExposeProvenance
+                | CastKind::PointerWithExposedProvenance
+                | CastKind::IntToInt
+                | CastKind::FloatToInt
+                | CastKind::FloatToFloat
+                | CastKind::IntToFloat
+                | CastKind::FnPtrToPtr
+                | CastKind::BoxDerefTransmute
+                | CastKind::Subtype => false,
+            },
             Rvalue::Use(op, _) => op.place().is_some_and(|place| {
                 !place.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref))
                     && state.arg_raw_ptr.contains(place.local)
@@ -1401,7 +1525,15 @@ pub(super) fn transfer_assignment<'tcx>(
                         && state.arg_raw_ptr.contains(place.local)
                 })
             }),
-            _ => false,
+            Rvalue::Ref(..)
+            | Rvalue::Reborrow(..)
+            | Rvalue::CopyForDeref(..)
+            | Rvalue::Repeat(..)
+            | Rvalue::ThreadLocalRef(..)
+            | Rvalue::BinaryOp(..)
+            | Rvalue::UnaryOp(..)
+            | Rvalue::Discriminant(..)
+            | Rvalue::WrapUnsafeBinder(..) => false,
         };
         if carries_raw_arg && state.arg_raw_ptr.insert(dst.local) {
             changed = true;
@@ -1446,7 +1578,15 @@ pub(super) fn transfer_assignment<'tcx>(
             | Rvalue::Reborrow(_, _, place)
             | Rvalue::CopyForDeref(place) => Some(*place),
             Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) => Some(*place),
-            _ => None,
+            Rvalue::Use(Operand::Constant(_) | Operand::RuntimeChecks(_), _)
+            | Rvalue::Repeat(..)
+            | Rvalue::ThreadLocalRef(..)
+            | Rvalue::Cast(..)
+            | Rvalue::BinaryOp(..)
+            | Rvalue::UnaryOp(..)
+            | Rvalue::Discriminant(..)
+            | Rvalue::Aggregate(..)
+            | Rvalue::WrapUnsafeBinder(..) => None,
         };
         place.is_some_and(|place| {
             place.projection.iter().any(|elem| {
@@ -1939,12 +2079,21 @@ pub(super) fn transfer_terminator<'tcx>(
             mark_local!(analysis, bb, DeferralCauseKind::InlineAssembly, span);
             false
         }
-        TerminatorKind::TailCall { .. } => {
-            analysis.has_loop_or_opaque_call = true;
-            analysis.term_deferred[bb] = true;
-            mark_local!(analysis, bb, DeferralCauseKind::OpaqueIndirectCall, span);
-            false
-        }
+        TerminatorKind::TailCall { func, args, .. } => transfer_call(
+            tcx,
+            env,
+            instance,
+            body,
+            bb,
+            span,
+            func,
+            args,
+            Place::return_place(),
+            false,
+            true,
+            summaries,
+            analysis,
+        ),
         TerminatorKind::Drop { place, .. } => {
             let dropped_ty = place.ty(body, tcx).ty;
             let drop_has_sync_release = analysis.drop_ty_has_unacquired_release(
@@ -1974,6 +2123,7 @@ pub(super) fn transfer_terminator<'tcx>(
             args,
             *destination,
             target.is_none(),
+            false,
             summaries,
             analysis,
         ),
@@ -1992,6 +2142,7 @@ pub(super) fn transfer_call<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     destination: Place<'tcx>,
     diverges: bool,
+    tail_call: bool,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
     analysis: &mut AnalysisState<'tcx>,
 ) -> bool {
@@ -2107,6 +2258,61 @@ pub(super) fn transfer_call<'tcx>(
             .and_then(|callee| summaries.get(&callee).copied())
             .or_else(|| (!did.is_local()).then(|| tcx.preempt_export_summary(did)))
     });
+    if tail_call
+        && (indirect_call
+            || foreign_call
+            || callee_summary.is_none_or(|summary| {
+                summary.body_effect == BodyEffect::RequiresCallerDeferral
+            }))
+    {
+        analysis.tail_call_requires_caller_deferral = true;
+        analysis.has_loop_or_opaque_call = true;
+    }
+    let destination_is_pin = matches!(
+        destination_ty.kind(),
+        ty::Adt(adt, _) if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin)
+    );
+    let destination_carries_closure_state = destination_is_pin
+        || matches!(
+            destination_ty.kind(),
+            ty::Closure(..) | ty::Coroutine(..) | ty::CoroutineClosure(..)
+        );
+    let destination_is_mut_carrier = ty_is_mut_outparam_carrier(tcx, destination_ty);
+    let arg_to_return_mask = callee_summary.map_or(0, |summary| summary.arg_to_ret_mask);
+    if destination_carries_closure_state || destination_is_mut_carrier {
+        for (index, arg) in args.iter().enumerate() {
+            let flows_to_return = index < 64 && (arg_to_return_mask & (1u64 << index) != 0);
+            if !destination_carries_closure_state && !flows_to_return {
+                continue;
+            }
+            let Some(place) = arg.node.place() else { continue };
+            let targets = state.mut_ref_targets[place.local].clone();
+            if destination_is_mut_carrier {
+                changed |= state.mut_ref_targets[destination.local]
+                    .extend_from(&targets, body.local_decls.len());
+                if targets.is_empty()
+                    && ty_is_mut_outparam_carrier(tcx, body.local_decls[place.local].ty)
+                {
+                    changed |= state.mut_ref_targets[destination.local]
+                        .insert(place.local, body.local_decls.len());
+                }
+            }
+            if destination_carries_closure_state {
+                let mut propagated_upvars = SmallVec::<[Local; 8]>::new();
+                propagated_upvars.extend(state.closure_upvars[place.local].iter().copied());
+                targets.for_each(|target| {
+                    propagated_upvars.extend(state.closure_upvars[target].iter().copied());
+                });
+                let destination_upvars = &mut state.closure_upvars[destination.local];
+                for upvar in propagated_upvars {
+                    if !destination_upvars.contains(&upvar) {
+                        changed = true;
+                        destination_upvars.push(upvar);
+                    }
+                }
+            }
+        }
+    }
     let mut effect = callee_summary.map(compose_direct_call);
     let atomic_flags = call_metadata.atomic_flags;
     let root_returns_tls_or_thread_id = def_id.is_some_and(|did| {
@@ -2471,7 +2677,7 @@ pub(super) fn transfer_call<'tcx>(
         if call_effect.emit_local_poison {
             analysis.poison.insert(bb);
         }
-        if call_effect.defer_terminator {
+        if call_effect.defer_terminator && !tail_call {
             analysis.term_deferred[bb] = true;
             mark_local!(
                 analysis,
@@ -2534,8 +2740,11 @@ pub(super) fn transfer_call<'tcx>(
             {
                 let mut tainted = SmallVec::<[Local; 4]>::new();
                 tainted.push(place.local);
-                state.mut_ref_targets[place.local].for_each(|target| tainted.push(target));
                 tainted.extend(state.closure_upvars[place.local].iter().copied());
+                state.mut_ref_targets[place.local].for_each(|target| {
+                    tainted.push(target);
+                    tainted.extend(state.closure_upvars[target].iter().copied());
+                });
                 for target in tainted {
                     set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::UnknownRaw);
                     if target.index() >= 1
@@ -2556,8 +2765,11 @@ pub(super) fn transfer_call<'tcx>(
                 set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, place.local, ALL_FIELDS);
                 let mut tainted = SmallVec::<[Local; 4]>::new();
                 tainted.push(place.local);
-                state.mut_ref_targets[place.local].for_each(|target| tainted.push(target));
                 tainted.extend(state.closure_upvars[place.local].iter().copied());
+                state.mut_ref_targets[place.local].for_each(|target| {
+                    tainted.push(target);
+                    tainted.extend(state.closure_upvars[target].iter().copied());
+                });
                 for target in tainted {
                     state.taint_target_with_guard(target);
                     set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
@@ -2577,8 +2789,11 @@ pub(super) fn transfer_call<'tcx>(
             {
                 let mut tainted = SmallVec::<[Local; 4]>::new();
                 tainted.push(place.local);
-                state.mut_ref_targets[place.local].for_each(|target| tainted.push(target));
                 tainted.extend(state.closure_upvars[place.local].iter().copied());
+                state.mut_ref_targets[place.local].for_each(|target| {
+                    tainted.push(target);
+                    tainted.extend(state.closure_upvars[target].iter().copied());
+                });
                 for target in tainted {
                     set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::Tls);
                     set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);

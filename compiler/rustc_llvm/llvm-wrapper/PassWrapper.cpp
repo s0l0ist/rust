@@ -404,6 +404,7 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
                 *Outlined, MarkerMDKind,
                 TraceFn ? &OutlinedUnsafeReason : nullptr)) {
           Outlined->setLinkage(GlobalValue::InternalLinkage);
+          Outlined->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
           Outlined->removeFnAttr(Attribute::AlwaysInline);
           Outlined->removeFnAttr(Attribute::InlineHint);
           Outlined->addFnAttr(Attribute::NoInline);
@@ -471,6 +472,13 @@ public:
     unsigned SafePointMDKind = Ctx.getMDKindID("rust.preempt.safepoint");
     unsigned PCSectionsMDKind = LLVMContext::MD_pcsections;
     bool Changed = false;
+
+    if ((F.hasFnAttribute("rust-preempt-safe") ||
+         F.hasFnAttribute("rust-preempt-section-leaf")) &&
+        F.getUnnamedAddr() != GlobalValue::UnnamedAddr::None) {
+      F.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+      Changed = true;
+    }
 
     auto stripSafePoint = [&](Instruction &I) {
       if (I.getMetadata(PCSectionsMDKind)) {
@@ -580,6 +588,10 @@ public:
       }
       if (F.getSection() != SafeSection) {
         F.setSection(SafeSection);
+        Changed = true;
+      }
+      if (F.getUnnamedAddr() != GlobalValue::UnnamedAddr::None) {
+        F.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
         Changed = true;
       }
 
@@ -1742,6 +1754,11 @@ extern "C" LLVMRustResult LLVMRustOptimize(
         TheModule->getContext().getMDKindID("rust.preempt.marker");
     for (Function &F : *TheModule) {
       bool TraceFn = matchesPreemptTrace(PreemptTraceFilter, F.getName());
+      if ((F.hasFnAttribute("rust-preempt-section-leaf") ||
+           F.hasFnAttribute("rust-preempt-safe")) &&
+          F.getUnnamedAddr() != GlobalValue::UnnamedAddr::None) {
+        F.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+      }
       if (F.hasFnAttribute("rust-preempt-section-leaf")) {
         F.removeFnAttr("rust-preempt-safe");
         F.removeFnAttr("rust-preempt-safe-leaf");

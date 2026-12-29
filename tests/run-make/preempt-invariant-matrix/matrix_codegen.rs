@@ -145,3 +145,24 @@ impl MatrixStream for ScopedStream {
 pub fn matrix_make_scoped_stream(stream: &mut ScopedStream) -> &mut dyn MatrixStream {
     stream
 }
+
+// Identical arithmetic bodies with distinct preemption roles to verify that
+// `unnamed_addr` is cleared and linker ICF cannot fold them into one section.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn matrix_icf_safe_body(x: u64) -> u64 {
+    let mut acc = x ^ 0x517cc1b727220a95;
+    for i in 0_u64..128 {
+        acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(i | 1);
+    }
+    acc
+}
+
+#[preempt_uninstrumented]
+#[unsafe(no_mangle)]
+pub extern "Rust" fn matrix_icf_uninstrumented_body(x: u64) -> u64 {
+    let mut acc = x ^ 0x517cc1b727220a95;
+    for i in 0_u64..128 {
+        acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(i | 1);
+    }
+    acc
+}

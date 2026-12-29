@@ -402,7 +402,12 @@ pub(crate) fn has_unreleased_acquire_reaching_return(
     let returns: Vec<_> = body
         .basic_blocks
         .iter()
-        .map(|block| matches!(block.terminator.kind, TerminatorKind::Return))
+        .map(|block| {
+            matches!(
+                block.terminator.kind,
+                TerminatorKind::Return | TerminatorKind::TailCall { .. }
+            )
+        })
         .collect();
     let succs: Vec<Vec<_>> = body
         .basic_blocks

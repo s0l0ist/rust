@@ -835,7 +835,19 @@ fn is_user_code_block(kind: &TerminatorKind<'_>) -> bool {
         TerminatorKind::Call { target: Some(_), .. }
         | TerminatorKind::Drop { .. }
         | TerminatorKind::TailCall { .. } => true,
-        _ => false,
+        TerminatorKind::Goto { .. }
+        | TerminatorKind::SwitchInt { .. }
+        | TerminatorKind::UnwindResume
+        | TerminatorKind::UnwindTerminate(_)
+        | TerminatorKind::Return
+        | TerminatorKind::Unreachable
+        | TerminatorKind::Call { target: None, .. }
+        | TerminatorKind::Assert { .. }
+        | TerminatorKind::Yield { .. }
+        | TerminatorKind::CoroutineDrop
+        | TerminatorKind::FalseEdge { .. }
+        | TerminatorKind::FalseUnwind { .. }
+        | TerminatorKind::InlineAsm { .. } => false,
     }
 }
 

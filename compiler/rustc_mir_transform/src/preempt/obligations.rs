@@ -733,7 +733,10 @@ pub(super) fn poison_reaches_return(body: &Body<'_>, poison: &DenseBitSet<BasicB
         if block.is_cleanup {
             continue;
         }
-        if matches!(block.terminator.kind, TerminatorKind::Return) {
+        if matches!(
+            block.terminator.kind,
+            TerminatorKind::Return | TerminatorKind::TailCall { .. }
+        ) {
             return true;
         }
         for successor in block.terminator.successors() {

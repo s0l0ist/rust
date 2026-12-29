@@ -52,7 +52,7 @@ impl BalanceState {
     }
 
     fn has_unbalanced_exit(self) -> bool {
-        matches!(self.depth, DepthState::Known(depth) if depth > 0) && !self.poisoned
+        self.depth != DepthState::Known(0) && !self.poisoned
     }
 
     fn merge(self, other: Self) -> Self {
@@ -60,6 +60,55 @@ impl BalanceState {
             depth: if self.depth == other.depth { self.depth } else { DepthState::Unknown },
             poisoned: self.poisoned || other.poisoned,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalExit {
+    Return,
+    UnwindResume,
+    TailCall,
+    CoroutineDrop,
+}
+
+fn terminal_exit(kind: &TerminatorKind<'_>) -> Option<TerminalExit> {
+    match kind {
+        TerminatorKind::Return => Some(TerminalExit::Return),
+        TerminatorKind::UnwindResume => Some(TerminalExit::UnwindResume),
+        TerminatorKind::TailCall { .. } => Some(TerminalExit::TailCall),
+        TerminatorKind::CoroutineDrop => Some(TerminalExit::CoroutineDrop),
+        TerminatorKind::Goto { .. }
+        | TerminatorKind::SwitchInt { .. }
+        | TerminatorKind::UnwindTerminate(_)
+        | TerminatorKind::Unreachable
+        | TerminatorKind::Drop { .. }
+        | TerminatorKind::Call { .. }
+        | TerminatorKind::Assert { .. }
+        | TerminatorKind::Yield { .. }
+        | TerminatorKind::FalseEdge { .. }
+        | TerminatorKind::FalseUnwind { .. }
+        | TerminatorKind::InlineAsm { .. } => None,
+    }
+}
+
+fn terminal_exit_has_unbalanced_deferral(exit: TerminalExit, state: BalanceState) -> bool {
+    match exit {
+        TerminalExit::Return
+        | TerminalExit::UnwindResume
+        | TerminalExit::TailCall
+        | TerminalExit::CoroutineDrop => state.has_unbalanced_exit(),
+    }
+}
+
+fn cleanup_unwind_successor(
+    action: &UnwindAction,
+    state: BalanceState,
+) -> Option<(BasicBlock, BalanceState)> {
+    match action {
+        UnwindAction::Cleanup(target) => Some((*target, state)),
+        UnwindAction::Continue
+        | UnwindAction::Unreachable
+        | UnwindAction::Terminate(_) => None,
     }
 }
 
@@ -229,28 +278,39 @@ pub(crate) fn verify_post_opt<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
             }
         }
 
-        match &term.kind {
-            TerminatorKind::Return
-            | TerminatorKind::UnwindResume
-            | TerminatorKind::TailCall { .. }
-            | TerminatorKind::CoroutineDrop
-                if state.has_unbalanced_exit() =>
-            {
-                tcx.dcx().span_delayed_bug(
-                    term.source_info.span,
-                    "preemption deferral remains active at function exit",
-                );
-            }
-            _ => {}
-        }
-        if state.has_unbalanced_exit() && term.unwind() == Some(&UnwindAction::Continue) {
+        if let Some(exit) = terminal_exit(&term.kind)
+            && terminal_exit_has_unbalanced_deferral(exit, state)
+        {
             tcx.dcx().span_delayed_bug(
                 term.source_info.span,
-                "preemption deferral remains active across unwind continue edge",
+                "preemption deferral remains active at function exit",
             );
         }
 
+        let unwind_cleanup = match term.unwind() {
+            Some(UnwindAction::Continue) => {
+                if state.has_unbalanced_exit() {
+                    tcx.dcx().span_delayed_bug(
+                        term.source_info.span,
+                        "preemption deferral remains active across unwind continue edge",
+                    );
+                }
+                None
+            }
+            Some(action @ UnwindAction::Cleanup(_)) => {
+                cleanup_unwind_successor(action, state)
+            }
+            Some(UnwindAction::Unreachable | UnwindAction::Terminate(_)) | None => None,
+        };
+
+        if let Some((cleanup, cleanup_state)) = unwind_cleanup {
+            propagate(cleanup, cleanup_state, &mut incoming, &mut queue);
+        }
+
         for successor in term.successors() {
+            if unwind_cleanup.is_some_and(|(cleanup, _)| cleanup == successor) {
+                continue;
+            }
             propagate(successor, state, &mut incoming, &mut queue);
         }
     }
@@ -309,7 +369,11 @@ fn is_exempt_foreign_call<'tcx>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BalanceState, DepthState};
+    use super::{
+        BalanceState, DepthState, TerminalExit, cleanup_unwind_successor,
+        terminal_exit_has_unbalanced_deferral,
+    };
+    use rustc_middle::mir::{BasicBlock, UnwindAction};
 
     #[test]
     fn merge_combines_depth_and_poison() {
@@ -351,5 +415,33 @@ mod tests {
         assert!(BalanceState::ZERO.exit().is_err());
         assert!(BalanceState::ZERO.enter().has_unbalanced_exit());
         assert!(!BalanceState::ZERO.enter().poison().has_unbalanced_exit());
+    }
+
+    #[test]
+    fn tail_call_rejects_unbalanced_deferral() {
+        assert!(terminal_exit_has_unbalanced_deferral(
+            TerminalExit::TailCall,
+            BalanceState::ZERO.enter(),
+        ));
+        assert!(!terminal_exit_has_unbalanced_deferral(
+            TerminalExit::TailCall,
+            BalanceState::ZERO.enter().poison(),
+        ));
+        assert!(terminal_exit_has_unbalanced_deferral(
+            TerminalExit::TailCall,
+            BalanceState { depth: DepthState::Unknown, poisoned: false },
+        ));
+    }
+
+    #[test]
+    fn coroutine_drop_and_cleanup_unwind_preserve_deferral_state() {
+        let active = BalanceState::ZERO.enter();
+        assert!(terminal_exit_has_unbalanced_deferral(TerminalExit::CoroutineDrop, active));
+
+        let cleanup = BasicBlock::from_usize(1);
+        assert_eq!(
+            cleanup_unwind_successor(&UnwindAction::Cleanup(cleanup), active),
+            Some((cleanup, active)),
+        );
     }
 }
