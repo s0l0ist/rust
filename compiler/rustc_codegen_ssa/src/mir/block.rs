@@ -1668,6 +1668,14 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
 
             let merging_succ = self.codegen_terminator(bx, bb, &data.terminator);
 
+            if self
+                .preempt_safe_loop_headers
+                .as_ref()
+                .is_some_and(|headers| headers.contains(bb))
+            {
+                bx.mark_preempt_safe_range(bx.llbb(), None);
+            }
+
             if let MergingSucc::False = merging_succ {
                 break;
             }

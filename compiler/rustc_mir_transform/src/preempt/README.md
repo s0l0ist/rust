@@ -1,6 +1,6 @@
 # Deferred Hard Preemption Architecture
 
-This document records the completed Wave 0–4B deferred hard preemption architecture at summary schema v13 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, and runtime deferral state.
+This document records the deferred hard preemption architecture at summary schema v14 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
 
 ## 1. Design Overview
 
@@ -16,9 +16,9 @@ The analysis fails closed when metadata or effects are uncertain. It classifies 
 
 `Ty::is_preempt_send` in `compiler/rustc_middle/src/ty/util.rs` performs the canonical preemption-specific `Send` check. It handles trivial types directly, rejects raw pointers, and uses the cached trait query for other types after erasing and anonymizing regions. `Ty::preempt_ty_props` also erases and anonymizes regions before using the cached property query. These queries centralize type facts consumed by MIR analysis.
 
-## 3. Summary Schema v13
+## 3. Summary Schema v14
 
-`PREEMPT_SUMMARY_SCHEMA_VERSION` is `13`. The version covers changes to summary layout and preemption analysis semantics that affect incremental state.
+`PREEMPT_SUMMARY_SCHEMA_VERSION` is `14`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, and preemption analysis semantics that affect incremental state.
 
 `PreemptSummary` is an orthogonal product lattice. Its fields represent independent dimensions, and `PreemptSummary::join` combines them component by component.
 
@@ -62,13 +62,19 @@ Lock-guard recognition uses behavioral evidence from drop glue. A drop-glue summ
 
 `provenance.rs` first scans eligible bodies for a linear-time fast path. Bodies that need full analysis use sparse facts propagated in reverse postorder. Top-level field masks retain field-specific guard and TLS facts through aggregate updates. `PointerOrigin` tracks whether an address remains task-private, has unknown raw provenance, or originates in TLS.
 
-`solver.rs` composes summaries over the monomorphized direct-call graph. It solves recursive strongly connected components and exposes summaries to MIR lowering and code generation. Indirect calls use the shared `indirect_shim_decision` policy from the summary type.
+Pointer-copy, write, and swap operations (`PtrCopyTransfer` in `intrinsics.rs`) propagate `PointerOrigin::Tls` and guard obligations across both `#[rustc_intrinsic]` calls and un-inlined `core::ptr` wrappers at `-O0` (`INV-C5`). `ty_is_mut_outparam_carrier` recognizes `Pin<&mut Self>` alongside mutable references, raw mutable pointers, closures, and coroutines so guards stored into `Future` state across `Poll::Pending` stay tracked for concrete and `dyn Future` polls (`INV-R6`). `ty_is_tls_index_key` and `AbstractState::tls_value_locals` track TLS-derived copyable index keys (`PreemptValue` or `ThreadId`) and taint `&T` where `T: !Sync` returned by indexing or lookup calls, keeping stack-local task-private `RefCell` borrows (`BorrowRef`, `Ref`, `BorrowRefMut`, `RefMut`) preemptible while protecting outlined and inlined TLS-indexed pools (`INV-M2`).
+
+`obligations.rs` classifies non-calling `SelfContainedDeferred` leaves (including TLS leaves and non-TLS leaves using pure or atomic intrinsics) as `FnRole::SectionLeaf` when async safepoints are active under optimization and cause/diagnostic emission is off. Those leaves remain `noinline` outside the safe section and omit `compiler_enter` and `compiler_exit` calls.
+
+`solver.rs` composes summaries over the monomorphized direct-call graph. It solves recursive strongly connected components with a 12-iteration fixed-point cap and fails closed to `RequiresCallerDeferral` with `SummaryFlags::CALLER_MUST_POISON` if an SCC fails to converge (`INV-C6`). Indirect calls use the shared `indirect_shim_decision` policy from the summary type.
 
 ## 5. Layer 4A — LLVM Safepoint Backend
 
-Code generation marks eligible functions with LLVM attributes based on their MIR summary. A `Preemptible` function with `SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL` receives `"rust-preempt-safe"`. A `Preemptible` function whose summary omits that flag receives `"rust-preempt-safe-leaf"`. Runtime internals and boundary roles are excluded from these attributes.
+Code generation marks eligible functions with LLVM attributes based on their MIR summary. A `Preemptible` function with `SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL` receives `"rust-preempt-safe"`. A `Preemptible` function whose summary omits that flag receives `"rust-preempt-safe-leaf"`. A `SectionLeaf` function receives `"rust-preempt-section-leaf"`. Runtime internals and boundary roles are excluded from safe attributes.
 
-In `compiler/rustc_llvm/llvm-wrapper/PassWrapper.cpp`, `isPreemptSafeInstructions` checks the instruction-level conditions required for a function to remain safe. The wrapper performs the pre-optimization validation and strips unsafe attributes before the cross-boundary inlining gate. Safe callers keep calls within the allowed safe boundary. The post-optimization `PreemptSafePointSanitizePass` validates the optimized function, removes invalid safepoints and attributes, and emits the platform-specific safe section and PC metadata for functions that pass validation.
+In `compiler/rustc_llvm/llvm-wrapper/PassWrapper.cpp`, `isPreemptSafeInstructions` checks the instruction-level conditions required for a function to remain safe. The wrapper enforces `noinline` on `"rust-preempt-section-leaf"` functions, performs pre-optimization validation, and strips unsafe attributes before the cross-boundary inlining gate. Safe callers keep calls within the allowed safe boundary.
+
+For mixed functions containing MIR-verified safe loops, `lower.rs` emits `preempt_region_safe` on safe backedges in `async` mode under optimization and `rustc_codegen_ssa` attaches `!rust.preempt.safepoint` metadata to eligible loop headers. At the final optimized codegen stage, `OutlineSafeLoopsPass` uses `llvm::CodeExtractor` to extract validated safe loops into internal `noinline` `"rust-preempt-safe"` functions (`*.preempt_loop`) placed in the platform safe section and removes redundant synchronous `compiler_poll_point` calls. The post-optimization `PreemptSafePointSanitizePass` then validates every optimized function, removes invalid safepoints and attributes, and emits the platform-specific safe section and PC metadata for functions that pass validation.
 
 | Object format | Safe code section | Safepoint metadata |
 | --- | --- | --- |

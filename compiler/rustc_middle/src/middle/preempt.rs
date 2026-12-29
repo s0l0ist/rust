@@ -12,7 +12,7 @@ use crate::ty::{self, Ty, TyCtxt};
 /// Incremented whenever `PreemptSummary` layout or preemption incremental
 /// semantics change so local builds without a git commit hash cleanly
 /// invalidate stale `dep-graph.bin` caches when `-Zpreempt-mode` is enabled.
-pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 13;
+pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 14;
 
 pub fn instance_stable_key<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Fingerprint {
     tcx.with_stable_hashing_context(|mut hcx| {

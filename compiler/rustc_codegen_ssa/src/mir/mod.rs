@@ -10,7 +10,7 @@ use rustc_middle::mir;
 use rustc_middle::mir::{Body, Local, UnwindTerminateReason, traversal};
 use rustc_middle::ty::layout::{FnAbiOf, HasTyCtxt, HasTypingEnv, TyAndLayout};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
-use rustc_span::{ErrorGuaranteed, bug, span_bug};
+use rustc_span::{ErrorGuaranteed, bug, span_bug, sym};
 use rustc_target::callconv::{FnAbi, IndirectMode, PassMode};
 use tracing::{debug, instrument};
 
@@ -95,6 +95,8 @@ pub struct FunctionCx<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> {
 
     /// Cached unreachable block
     unreachable_block: Option<Bx::BasicBlock>,
+
+    preempt_safe_loop_headers: Option<DenseBitSet<mir::BasicBlock>>,
 
     /// Cached terminate upon unwinding block and its reason. For non-wasm
     /// targets, there is at most one such block per function, stored at index
@@ -274,6 +276,27 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     let cleanup_kinds = base::wants_new_eh_instructions(&tcx.sess.target)
         .then(|| analyze::cleanup_kinds(&mir, &nop_landing_pads));
 
+    let preempt_safe_loop_headers = if tcx.sess.opts.unstable_opts.preempt_mode
+        .emits_async_safepoints()
+        && !tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
+    {
+        let mut headers = None;
+        for data in mir.basic_blocks.iter() {
+            if let mir::TerminatorKind::Call { func, target: Some(target), .. } =
+                &data.terminator.kind
+                && let ty::FnDef(def_id, _) = func.ty(&mir.local_decls, tcx).kind()
+                && tcx.is_diagnostic_item(sym::preempt_region_safe, def_id)
+            {
+                headers
+                    .get_or_insert_with(|| DenseBitSet::new_empty(mir.basic_blocks.len()))
+                    .insert(*target);
+            }
+        }
+        headers
+    } else {
+        None
+    };
+
     let cached_llbbs: IndexVec<mir::BasicBlock, CachedLlbb<Bx::BasicBlock>> =
         mir.basic_blocks
             .indices()
@@ -291,6 +314,7 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         personality_slot: None,
         cached_llbbs,
         unreachable_block: None,
+        preempt_safe_loop_headers,
         terminate_blocks: IndexVec::from_elem(None, &mir.basic_blocks),
         cleanup_kinds,
         landing_pads: IndexVec::from_elem(None, &mir.basic_blocks),

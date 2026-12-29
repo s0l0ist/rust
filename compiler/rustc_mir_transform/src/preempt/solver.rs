@@ -398,7 +398,7 @@ fn solve_scc_component<'tcx>(
     }
 
     let mut changed = true;
-    for _ in 0..4 {
+    for _ in 0..12 {
         if !changed {
             break;
         }
@@ -430,6 +430,7 @@ fn solve_scc_component<'tcx>(
         for &member in &component {
             let mut summary =
                 PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall);
+            summary.flags.insert(SummaryFlags::CALLER_MUST_POISON);
             summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
             summaries.insert(member, strip_refcount_drop_release(tcx, member, summary));
         }

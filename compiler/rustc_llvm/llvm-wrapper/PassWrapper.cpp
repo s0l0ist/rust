@@ -5,10 +5,13 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/Lint.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/CodeGen/CommandFlags.h"
@@ -57,6 +60,7 @@
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #endif
 #include "llvm/Transforms/Utils/CanonicalizeAliases.h"
+#include "llvm/Transforms/Utils/CodeExtractor.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 #include "llvm/Transforms/Utils/NameAnonGlobals.h"
 #include <set>
@@ -134,6 +138,228 @@ bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
   }
   return true;
 }
+
+bool isPreemptPollPointCall(const Instruction &I) {
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (!CB)
+    return false;
+  const auto *Callee = dyn_cast<Function>(
+      CB->getCalledOperand()->stripPointerCasts());
+  if (!Callee)
+    return false;
+  StringRef Name = Callee->getName();
+  return (Name.contains("4core4sync7preempt") &&
+          Name.contains("compiler_poll_point")) ||
+         Name.starts_with("__rust_preempt_poll_point") ||
+         Name.starts_with("preempt_compiler_poll_point");
+}
+
+bool isSingleThreadFence(const Instruction &I) {
+  const auto *FI = dyn_cast<FenceInst>(&I);
+  return FI && FI->getSyncScopeID() == SyncScope::SingleThread;
+}
+
+bool isPreemptHelperOrRuntimeFn(const Function &F) {
+  StringRef Name = F.getName();
+  return Name.starts_with("__rust_preempt_") ||
+         Name.starts_with("preempt_compiler_") ||
+         Name.contains("4core4sync7preempt");
+}
+
+void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
+                                      unsigned SafePointMDKind) {
+  SmallVector<Function *, 32> Candidates;
+  for (Function &F : M) {
+    if (!F.isDeclaration() && !F.hasFnAttribute("rust-preempt-safe") &&
+        !F.hasFnAttribute("rust-preempt-section-leaf") &&
+        !isPreemptHelperOrRuntimeFn(F) && F.size() > 1)
+      Candidates.push_back(&F);
+  }
+
+  for (Function *F : Candidates) {
+    DenseSet<BasicBlock *> TriedHeaders;
+    for (unsigned ExtractionCount = 0; ExtractionCount < 16;
+         ++ExtractionCount) {
+      DominatorTree DT(*F);
+      LoopInfo LI(DT);
+      bool ExtractedLoop = false;
+
+      for (Loop *L : LI) {
+        BasicBlock *Header = L->getHeader();
+        if (TriedHeaders.contains(Header))
+          continue;
+
+        bool IsMirAuthorized = false;
+        for (BasicBlock *BB : L->blocks()) {
+          for (Instruction &I : *BB) {
+            if (isPreemptPollPointCall(I) ||
+                I.getMetadata(SafePointMDKind)) {
+              IsMirAuthorized = true;
+              break;
+            }
+          }
+          if (IsMirAuthorized)
+            break;
+        }
+        if (!IsMirAuthorized)
+          continue;
+
+        bool IsOutlineSafe = true;
+        for (BasicBlock *BB : L->blocks()) {
+          if (BB->isEHPad() || BB->hasAddressTaken()) {
+            IsOutlineSafe = false;
+            break;
+          }
+
+          bool HasPollPointCall = false;
+          for (Instruction &I : *BB)
+            HasPollPointCall |= isPreemptPollPointCall(I);
+
+          for (Instruction &I : *BB) {
+            if (isa<InvokeInst>(&I) || I.isEHPad() ||
+                I.getMetadata(MarkerMDKind) || isa<AllocaInst>(&I) ||
+                isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I)) {
+              IsOutlineSafe = false;
+              break;
+            }
+
+            if (isPreemptPollPointCall(I))
+              continue;
+
+            if (auto *FI = dyn_cast<FenceInst>(&I)) {
+              if (isSingleThreadFence(*FI) && HasPollPointCall)
+                continue;
+              IsOutlineSafe = false;
+              break;
+            }
+
+            if (auto *LI = dyn_cast<LoadInst>(&I)) {
+              if (LI->isVolatile() ||
+                  (LI->isAtomic() &&
+                   LI->getSyncScopeID() != SyncScope::SingleThread &&
+                   F->getDataLayout().getTypeStoreSizeInBits(LI->getType()) >
+                       64)) {
+                IsOutlineSafe = false;
+                break;
+              }
+            } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+              if (SI->isVolatile() ||
+                  (SI->isAtomic() &&
+                   SI->getSyncScopeID() != SyncScope::SingleThread &&
+                   F->getDataLayout().getTypeStoreSizeInBits(
+                       SI->getValueOperand()->getType()) > 64)) {
+                IsOutlineSafe = false;
+                break;
+              }
+            }
+
+            if (auto *CB = dyn_cast<CallBase>(&I)) {
+              if (CB->isInlineAsm()) {
+                const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
+                if (!IA || !IA->getAsmString().empty()) {
+                  IsOutlineSafe = false;
+                  break;
+                }
+              } else {
+                const auto *Callee = dyn_cast<Function>(
+                    CB->getCalledOperand()->stripPointerCasts());
+                if (!Callee ||
+                    (!Callee->isIntrinsic() &&
+                     (Callee->isDeclaration() ||
+                      !Callee->hasFnAttribute("rust-preempt-safe") ||
+                      isPreemptHelperOrRuntimeFn(*Callee)))) {
+                  IsOutlineSafe = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (!IsOutlineSafe)
+            break;
+        }
+        if (!IsOutlineSafe) {
+          TriedHeaders.insert(Header);
+          continue;
+        }
+
+        SmallVector<BasicBlock *, 16> Blocks;
+        Blocks.push_back(Header);
+        for (BasicBlock *BB : L->blocks())
+          if (BB != Header)
+            Blocks.push_back(BB);
+
+        CodeExtractorAnalysisCache CEAC(*F);
+        CodeExtractor CE(Blocks, &DT, /*AggregateArgs=*/false, nullptr,
+                         nullptr, nullptr, /*AllowVarArgs=*/false,
+                         /*AllowAlloca=*/false, /*AllocationBlock=*/nullptr,
+                         /*DeallocationBlocks=*/{},
+                         /*Suffix=*/"preempt_loop");
+        if (!CE.isEligible()) {
+          TriedHeaders.insert(Header);
+          continue;
+        }
+
+        Function *Outlined = CE.extractCodeRegion(CEAC);
+        TriedHeaders.insert(Header);
+        if (!Outlined)
+          continue;
+
+        Outlined->setMetadata(SafePointMDKind, nullptr);
+
+        SmallPtrSet<BasicBlock *, 16> PollBlocks;
+        for (BasicBlock &BB : *Outlined) {
+          for (Instruction &I : BB) {
+            if (isPreemptPollPointCall(I)) {
+              PollBlocks.insert(&BB);
+              break;
+            }
+          }
+        }
+
+        for (BasicBlock &BB : *Outlined) {
+          for (auto It = BB.begin(); It != BB.end();) {
+            Instruction *I = &*It++;
+            bool Erase = isPreemptPollPointCall(*I) ||
+                         (PollBlocks.contains(&BB) &&
+                          isSingleThreadFence(*I));
+            I->setMetadata(SafePointMDKind, nullptr);
+            if (Erase)
+              I->eraseFromParent();
+          }
+        }
+
+        if (isPreemptSafeInstructions(*Outlined, MarkerMDKind)) {
+          Outlined->setLinkage(GlobalValue::InternalLinkage);
+          Outlined->removeFnAttr(Attribute::AlwaysInline);
+          Outlined->removeFnAttr(Attribute::InlineHint);
+          Outlined->addFnAttr(Attribute::NoInline);
+          Outlined->removeFnAttr("rust-preempt-safe-leaf");
+          Outlined->addFnAttr("rust-preempt-safe");
+        }
+
+        ExtractedLoop = true;
+        break;
+      }
+
+      if (!ExtractedLoop)
+        break;
+    }
+  }
+}
+
+class OutlineSafeLoopsPass : public PassInfoMixin<OutlineSafeLoopsPass> {
+  unsigned MarkerMDKind;
+  unsigned SafePointMDKind;
+
+public:
+  OutlineSafeLoopsPass(unsigned MarkerMDKind, unsigned SafePointMDKind)
+      : MarkerMDKind(MarkerMDKind), SafePointMDKind(SafePointMDKind) {}
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    outlineSafeLoopsInMixedFunctions(M, MarkerMDKind, SafePointMDKind);
+    return PreservedAnalyses::none();
+  }
+};
 
 class PreemptSafePointSanitizePass
     : public PassInfoMixin<PreemptSafePointSanitizePass> {
@@ -1226,6 +1452,13 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                                      TargetTriple.isOSBinFormatELF(),
                                      SafeSection)));
   };
+  auto AddPreemptSafeLoopOutliner = [&] {
+    unsigned MarkerMDKind =
+        TheModule->getContext().getMDKindID("rust.preempt.marker");
+    unsigned SafePointMDKind =
+        TheModule->getContext().getMDKindID("rust.preempt.safepoint");
+    MPM.addPass(OutlineSafeLoopsPass(MarkerMDKind, SafePointMDKind));
+  };
   bool NeedThinLTOBufferPasses = ThinLTOBufferRef != nullptr;
   auto ThinLTOBuffer = std::make_unique<LLVMRustBuffer>();
   auto ThinLTOSummaryBuffer = std::make_unique<LLVMRustBuffer>();
@@ -1367,6 +1600,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     bool IsFinalStage = OptStage != LLVMRustOptStage::PreLinkThinLTO &&
                         OptStage != LLVMRustOptStage::PreLinkFatLTO;
     if (IsFinalStage || !SanitizedBeforeBitcode) {
+      if (IsFinalStage && OptLevel != OptimizationLevel::O0)
+        AddPreemptSafeLoopOutliner();
       AddPreemptSanitizer(IsFinalStage);
     }
   }

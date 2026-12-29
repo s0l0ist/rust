@@ -95,6 +95,7 @@ pub(crate) struct AbstractState {
     pub(crate) arg_dep_masks: IndexVec<Local, u64>,
     pub(crate) global_static_locals: DenseBitSet<Local>,
     pub(crate) global_mut_static_locals: DenseBitSet<Local>,
+    pub(crate) tls_value_locals: DenseBitSet<Local>,
     pub(crate) mut_ref_targets: IndexVec<Local, SmallLocalSet>,
     pub(crate) closure_upvars: IndexVec<Local, Vec<Local>>,
 }
@@ -124,6 +125,7 @@ impl AbstractState {
             arg_dep_masks: IndexVec::from_elem_n(0u64, local_count),
             global_static_locals: DenseBitSet::new_empty(local_count),
             global_mut_static_locals: DenseBitSet::new_empty(local_count),
+            tls_value_locals: DenseBitSet::new_empty(local_count),
             mut_ref_targets: IndexVec::from_elem_n(SmallLocalSet::new(), local_count),
             closure_upvars: IndexVec::from_elem_n(Vec::new(), local_count),
         };
@@ -134,6 +136,7 @@ impl AbstractState {
             {
                 if is_thread_local {
                     state.ptr_origin[local] = PointerOrigin::Tls;
+                    state.tls_value_locals.insert(local);
                 } else {
                     state.global_static_locals.insert(local);
                     if tcx.is_mutable_static(def_id) {
@@ -157,6 +160,7 @@ impl AbstractState {
             }
             if ty_is_std_thread_id(tcx, ty) {
                 state.thread_id.insert(local);
+                state.tls_value_locals.insert(local);
             }
             if matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..)) {
                 state.arg_ref_locals.insert(local);
@@ -430,6 +434,35 @@ pub(crate) fn ty_is_std_thread_id<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool
         ty::Ref(_, inner, _) => ty_is_std_thread_id(tcx, inner),
         _ => false,
     }
+}
+
+pub(crate) fn ty_is_mut_outparam_carrier<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    match ty.kind() {
+        ty::Ref(_, _, ty::Mutability::Mut)
+        | ty::RawPtr(..)
+        | ty::Closure(..)
+        | ty::Coroutine(..) => true,
+        ty::Adt(adt, args) if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin) => {
+            args.types()
+                .next()
+                .is_some_and(|inner| ty_is_mut_outparam_carrier(tcx, inner))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn ty_is_tls_index_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    if ty.is_unit()
+        || matches!(ty.kind(), ty::Bool | ty::Ref(..) | ty::RawPtr(..))
+        || !tcx.type_is_copy_modulo_regions(env, ty)
+    {
+        return false;
+    }
+    ty_is_std_thread_id(tcx, ty) || ty.is_preempt_value(tcx, env)
 }
 
 pub(crate) fn def_id_is_ptr_addr(tcx: TyCtxt<'_>, def_id: rustc_hir::def_id::DefId) -> bool {
@@ -831,7 +864,13 @@ pub(crate) fn rvalue_arg_dep_mask(rvalue: &Rvalue<'_>, masks: &IndexVec<Local, u
 }
 
 pub(crate) fn rvalue_uses_any(rvalue: &Rvalue<'_>, set: &DenseBitSet<Local>) -> bool {
-    let op_in = |op: &Operand<'_>| op.place().is_some_and(|place| set.contains(place.local));
+    let place_in = |place: &Place<'_>| {
+        set.contains(place.local)
+            || place.projection.iter().any(|elem| {
+                matches!(elem, ProjectionElem::Index(index) if set.contains(index))
+            })
+    };
+    let op_in = |op: &Operand<'_>| op.place().is_some_and(|place| place_in(&place));
     match rvalue {
         Rvalue::Use(op, _)
         | Rvalue::Cast(_, op, _)
@@ -841,7 +880,7 @@ pub(crate) fn rvalue_uses_any(rvalue: &Rvalue<'_>, set: &DenseBitSet<Local>) -> 
         Rvalue::Ref(_, _, place)
         | Rvalue::RawPtr(_, place)
         | Rvalue::Reborrow(_, _, place)
-        | Rvalue::CopyForDeref(place) => set.contains(place.local),
+        | Rvalue::CopyForDeref(place) => place_in(place),
         Rvalue::BinaryOp(_, ops) => op_in(&ops.0) || op_in(&ops.1),
         Rvalue::Aggregate(_, ops) => ops.iter().any(op_in),
         _ => false,

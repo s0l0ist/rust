@@ -5,6 +5,10 @@
 
 use std::cell::Cell;
 
+extern "C" {
+    fn ext_hook();
+}
+
 thread_local! {
     static TLS_CELL: Cell<u64> = const { Cell::new(0) };
 }
@@ -26,11 +30,28 @@ pub unsafe extern "C" fn raw_cell_write(ptr: *const Cell<u64>, value: u64) {
     // CHECK-SAME: #[[RAW_ATTR:[0-9]+]]
     // CHECK-NOT: section ".text.preempt_safe"
     // CHECK-NOT: section "__TEXT,__preempt_safe
-    // CHECK: fence syncscope("singlethread") seq_cst
-    // CHECK: asm sideeffect "", "~{memory}"()
+    // CHECK-NOT: compiler_enter
+    // CHECK-NOT: compiler_exit
+    // CHECK: store i64
     // CHECK: ret void
     unsafe { (*ptr).set(value) };
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn raw_cell_write_with_call(ptr: *const Cell<u64>, value: u64) {
+    // CHECK-LABEL: define{{.*}} @raw_cell_write_with_call(
+    // CHECK-SAME: #[[CALL_ATTR:[0-9]+]]
+    // CHECK-NOT: section ".text.preempt_safe"
+    // CHECK-NOT: section "__TEXT,__preempt_safe
+    // CHECK: fence syncscope("singlethread") seq_cst
+    // CHECK: asm sideeffect "", "~{memory}"()
+    // CHECK: ret void
+    unsafe {
+        (*ptr).set(value);
+        ext_hook();
+    }
+}
+
 // CHECK-DAG: attributes #[[PURE_ATTR]] = { {{.*}}"rust-preempt-safe"
-// CHECK-DAG: attributes #[[RAW_ATTR]] = {
+// CHECK-DAG: attributes #[[RAW_ATTR]] = { {{.*}}noinline{{.*}}"rust-preempt-section-leaf"
+// CHECK-DAG: attributes #[[CALL_ATTR]] = {

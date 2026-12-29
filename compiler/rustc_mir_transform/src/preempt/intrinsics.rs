@@ -4,6 +4,51 @@ use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
 use rustc_span::{Spanned, sym};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtrCopyTransfer {
+    SrcToDst { src: usize, dst: usize },
+    Bidirectional { a: usize, b: usize },
+}
+
+pub(crate) fn ptr_copy_transfer(tcx: TyCtxt<'_>, def_id: DefId) -> Option<PtrCopyTransfer> {
+    if let Some(intrinsic) = tcx.intrinsic(def_id) {
+        return match intrinsic.name {
+            ty::Intrinsic::Rustc(name) => match name.as_str() {
+                "copy" | "copy_nonoverlapping" => {
+                    Some(PtrCopyTransfer::SrcToDst { src: 0, dst: 1 })
+                }
+                "typed_swap_nonoverlapping" => {
+                    Some(PtrCopyTransfer::Bidirectional { a: 0, b: 1 })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+    }
+
+    if tcx.crate_name(def_id.krate) != sym::core {
+        return None;
+    }
+
+    let transfer = match tcx.item_name(def_id).as_str() {
+        "copy" | "copy_nonoverlapping" => {
+            PtrCopyTransfer::SrcToDst { src: 0, dst: 1 }
+        }
+        "write" | "write_unaligned" | "write_volatile" => {
+            PtrCopyTransfer::SrcToDst { src: 1, dst: 0 }
+        }
+        "swap" | "swap_nonoverlapping" => PtrCopyTransfer::Bidirectional { a: 0, b: 1 },
+        _ => return None,
+    };
+
+    let path = tcx.def_path(def_id);
+    let mut modules = path.data.iter().filter_map(|elem| match elem.data {
+        rustc_hir::definitions::DefPathData::TypeNs(name) => Some(name),
+        _ => None,
+    });
+    modules.next().is_some_and(|name| name.as_str() == "ptr").then_some(transfer)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct AtomicOrderingFlags {
     pub(crate) acquire: bool,

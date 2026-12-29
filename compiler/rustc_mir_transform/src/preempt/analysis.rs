@@ -14,7 +14,7 @@ use std::cell::RefCell;
 
 use super::domains::{
     AbstractState, PointerOrigin, def_id_is_ptr_addr, ty_can_carry_unknown_raw,
-    ty_contains_non_send_shared_ref,
+    ty_contains_non_send_shared_ref, ty_is_mut_outparam_carrier, ty_is_tls_index_key,
 };
 use super::sync_locks::{
     compute_sync_critical_section, has_unacquired_sync_release,
@@ -542,6 +542,7 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
                 .union(SummaryFlags::RETURNS_THREAD_ID),
         )
         && !super::solver::is_unit_or_unit_result(tcx, output_ty)
+        && ty_is_tls_index_key(tcx, env, output_ty)
     {
         flags.insert(SummaryFlags::RETURNS_TLS_VALUE);
     }
@@ -626,13 +627,8 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
                     continue;
                 }
                 let arg_ty = body.local_decls[local].ty;
-                if matches!(
-                    arg_ty.kind(),
-                    ty::Ref(_, _, ty::Mutability::Mut)
-                        | ty::RawPtr(..)
-                        | ty::Closure(..)
-                        | ty::Coroutine(..)
-                ) && !analysis.initial_guard.contains(local)
+                if ty_is_mut_outparam_carrier(tcx, arg_ty)
+                    && !analysis.initial_guard.contains(local)
                     && flow.block_has_guard_out(bb, local)
                 {
                     guard_args_mask |= 1u64 << arg_index;

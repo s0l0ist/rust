@@ -18,6 +18,7 @@ struct RuntimeItems {
     exit: Option<rustc_hir::def_id::DefId>,
     poison: Option<rustc_hir::def_id::DefId>,
     poll: Option<rustc_hir::def_id::DefId>,
+    region_safe: Option<rustc_hir::def_id::DefId>,
 }
 
 impl RuntimeItems {
@@ -27,6 +28,7 @@ impl RuntimeItems {
             exit: tcx.get_diagnostic_item(sym::preempt_defer_exit),
             poison: tcx.get_diagnostic_item(sym::preempt_defer_poison),
             poll: tcx.get_diagnostic_item(sym::preempt_safepoint_poll),
+            region_safe: tcx.get_diagnostic_item(sym::preempt_region_safe),
         }
     }
 }
@@ -243,6 +245,7 @@ pub(crate) fn instrument_body<'tcx>(
         .flat_map(|(src, data)| data.terminator.successors().map(move |dst| (src, dst)))
         .collect::<Vec<_>>();
     let mut loop_edges = Vec::new();
+    let mut async_loop_edges = Vec::new();
     let needs_hybrid_sync_fallback = mode == rustc_session::config::PreemptMode::Hybrid
         && (result.summary.body_effect != BodyEffect::Preemptible
             || has_direct_non_async_safe_op(tcx, body));
@@ -269,6 +272,32 @@ pub(crate) fn instrument_body<'tcx>(
             loop_edges.push((src, dst));
         }
     }
+    if mode == rustc_session::config::PreemptMode::Async
+        && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+        && items.region_safe.is_some()
+        && !result.safe_blocks.is_empty()
+        && result.summary.body_effect != BodyEffect::Preemptible
+    {
+        let dominators = body.basic_blocks.dominators().clone();
+        for &(src, dst) in &original_edges {
+            if src.index() >= original_block_count
+                || dst.index() >= original_block_count
+                || body.basic_blocks[src].is_cleanup
+                || body.basic_blocks[dst].is_cleanup
+                || deferred_blocks.contains(src)
+                || deferred_blocks.contains(dst)
+                || !result.is_block_safe(src)
+                || !result.is_block_safe(dst)
+                || !dominators.dominates(dst, src)
+                || async_loop_edges.iter().any(|(old_src, old_dst)| {
+                    *old_src == src && *old_dst == dst
+                })
+            {
+                continue;
+            }
+            async_loop_edges.push((src, dst));
+        }
+    }
     let needs_indefinite_poison = result.needs_indefinite_poison;
     let mut poison_blocks = result
         .poison_blocks
@@ -291,7 +320,7 @@ pub(crate) fn instrument_body<'tcx>(
     let has_poison = items.poison.is_some() && !poison_blocks.is_empty();
     let needs_active_guard =
         !all_non_cleanup_deferred && cleanup_root_states.iter().any(|(_, state)| state.is_none());
-    if !has_any_deferred && loop_edges.is_empty() && !has_poison {
+    if !has_any_deferred && loop_edges.is_empty() && async_loop_edges.is_empty() && !has_poison {
         return;
     }
 
@@ -474,6 +503,21 @@ pub(crate) fn instrument_body<'tcx>(
             );
             redirect_edge(body, src, header, switch);
         }
+    }
+    for (src, header) in async_loop_edges {
+        let safe_block = add_call_block(
+            tcx,
+            body,
+            items.region_safe.unwrap(),
+            Vec::new(),
+            Place::from(unit),
+            header,
+            UnwindAction::Unreachable,
+            source_info,
+            Vec::new(),
+            false,
+        );
+        redirect_edge(body, src, header, safe_block);
     }
 
     let poison_on_start = items.poison.is_some() && poison_blocks.contains(&START_BLOCK);

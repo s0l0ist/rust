@@ -40,13 +40,20 @@ pub fn probe_arc_get_mut(arc: &mut Arc<u64>) -> bool {
 // CHECK-LABEL: define{{.*}}@probe_disjoint_metrics(
 // CHECK-NOT: compiler_enter_fast
 // CHECK-NOT: compiler_exit
+// CHECK-NOT: compiler_poll_point
 // CHECK: ret i64
 // CHECK-NOT: compiler_enter_fast
 // CHECK-NOT: compiler_exit
-// CHECK: call void @{{.*}}compiler_poll_point{{.*}}()
+// CHECK-NOT: compiler_poll_point
+// CHECK: call void @probe_disjoint_metrics.preempt_loop
 // CHECK-NOT: compiler_enter_fast
 // CHECK-NOT: compiler_exit
+// CHECK-NOT: compiler_poll_point
 // CHECK: }
+// CHECK-LABEL: define internal{{.*}}@{{.*}}preempt_loop
+// CHECK-SAME: section "{{(\.psafe|.*preempt_safe)}}
+// CHECK-NOT: compiler_poll_point
+// CHECK: ret void
 #[no_mangle]
 pub fn probe_disjoint_metrics(metrics: &DisjointMetrics, count: usize) -> usize {
     metrics.started.fetch_add(1, Ordering::AcqRel);

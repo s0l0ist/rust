@@ -372,7 +372,11 @@ pub(crate) fn is_section_protected_tls_leaf<'tcx>(
     body: &Body<'tcx>,
     summary: PreemptSummary,
 ) -> bool {
-    if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+    if !tcx.sess.opts.unstable_opts.preempt_mode.emits_async_safepoints()
+        || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+        || tcx.sess.opts.unstable_opts.preempt_emit_causes
+        || tcx.sess.opts.unstable_opts.preempt_diagnostics
+            != rustc_session::config::PreemptDiagnostics::None
         || matches!(
             instance.def,
             ty::InstanceKind::Shim(ty::ShimKind::Reify(
@@ -395,19 +399,6 @@ pub(crate) fn is_section_protected_tls_leaf<'tcx>(
 
     let is_tls_root = preempt_root_kind(tcx, instance.def_id())
         == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls);
-    if !is_tls_root
-        && !body.basic_blocks.iter().any(|block| {
-            block.statements.iter().any(|statement| match &statement.kind {
-                StatementKind::Assign(assign) => {
-                    matches!(&assign.1, Rvalue::ThreadLocalRef(_))
-                }
-                _ => false,
-            })
-        })
-    {
-        return false;
-    }
-
     body_is_pure_tls_leaf(tcx, instance, body, is_tls_root, 0, &mut FxHashSet::default())
 }
 
@@ -480,6 +471,9 @@ pub(super) fn body_is_pure_tls_leaf_inner<'tcx>(
                             if super::solver::def_id_is_pure_intrinsic(tcx, callee.def_id())
                                 || name.as_str().starts_with("atomic_load")
                                 || name.as_str().starts_with("atomic_store")
+                                || super::intrinsics::is_atomic_rmw(name.as_str())
+                                || name.as_str() == "atomic_fence"
+                                || name.as_str().starts_with("atomic_singlethreadfence")
                     ) {
                         continue;
                     }
@@ -531,7 +525,13 @@ pub(super) fn body_is_pure_tls_leaf_inner<'tcx>(
                     callee
                 };
                 let target_def_id = target_callee.def_id();
-                if tcx.is_foreign_item(target_def_id)
+                if matches!(
+                    target_callee.def,
+                    ty::InstanceKind::Virtual(..)
+                        | ty::InstanceKind::Intrinsic(..)
+                        | ty::InstanceKind::LlvmIntrinsic(..)
+                )
+                    || tcx.is_foreign_item(target_def_id)
                     || preempt_root_kind(tcx, target_def_id).is_some()
                     || is_preempt_runtime_attr(tcx, target_def_id)
                     || rustc_middle::middle::preempt::is_preempt_boundary_attr(tcx, target_def_id)
