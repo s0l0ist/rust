@@ -163,7 +163,7 @@ pub(crate) fn call_atomic_ordering_flags<'tcx>(
     def_id: DefId,
     call_args: &[Spanned<Operand<'tcx>>],
 ) -> Option<AtomicOrderingFlags> {
-    if !def_id_in_core_sync_atomic(tcx, def_id) {
+    if tcx.crate_name(def_id.krate) != sym::core {
         return None;
     }
 
@@ -201,6 +201,9 @@ pub(crate) fn call_atomic_ordering_flags<'tcx>(
             | "atomic_umin"
     );
     if !is_load && !is_store && !is_rmw {
+        return None;
+    }
+    if !def_id_in_core_sync_atomic(tcx, def_id) {
         return None;
     }
 

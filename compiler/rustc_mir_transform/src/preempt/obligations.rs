@@ -84,7 +84,7 @@ pub(super) fn analyze_sync_targets_and_guards<'tcx>(
     instance: Instance<'tcx>,
     body: &Body<'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) -> Vec<(BasicBlock, BasicBlock)> {
     let local_count = body.local_decls.len();
     let mut local_targets = IndexVec::from_elem_n(SyncTargetSet::default(), local_count);
@@ -314,7 +314,7 @@ pub(super) fn promote_sync_guard_local<'tcx>(
     local: Local,
     local_targets: &IndexVec<Local, SyncTargetSet>,
     blocking_releases_by_acq: &[(BasicBlock, SyncTargetSet, DenseBitSet<BasicBlock>)],
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) -> bool {
     let ty = body.local_decls[local].ty;
     if local.index() <= body.arg_count
@@ -328,7 +328,7 @@ pub(super) fn promote_sync_guard_local<'tcx>(
     if guard_targets.is_empty() {
         return false;
     }
-    if !super::solver::drop_ty_has_unacquired_release(tcx, env, ty, instance, summaries) {
+    if !analysis.drop_ty_has_unacquired_release(tcx, env, ty, instance, summaries) {
         return false;
     }
     if !blocking_releases_by_acq.iter().any(|(acq_bb, acq_targets, blocking_releases)| {
@@ -572,7 +572,7 @@ pub(super) fn body_is_pure_tls_leaf_inner<'tcx>(
     true
 }
 
-pub(super) fn mark_live_obligations(body: &Body<'_>, analysis: &mut AnalysisState) {
+pub(super) fn mark_live_obligations(body: &Body<'_>, analysis: &mut AnalysisState<'_>) {
     let Some(flow) = &analysis.flow else { return };
     if !flow.any_obligation {
         return;
@@ -581,26 +581,31 @@ pub(super) fn mark_live_obligations(body: &Body<'_>, analysis: &mut AnalysisStat
     let local_count = body.local_decls.len();
     let mut live_in = IndexVec::from_fn_n(|_| DenseBitSet::new_empty(local_count), count);
     let mut live_out = IndexVec::from_fn_n(|_| DenseBitSet::new_empty(local_count), count);
+    let mut next_out = DenseBitSet::new_empty(local_count);
+    let mut next_in = DenseBitSet::new_empty(local_count);
     let rpo: Vec<_> = body.basic_blocks.reverse_postorder().iter().copied().collect();
 
     for _ in 0..count.saturating_mul(local_count).saturating_add(1) {
         let mut changed = false;
         for &bb in rpo.iter().rev() {
             let block = &body.basic_blocks[bb];
-            let mut next_out = DenseBitSet::new_empty(local_count);
+            next_out.clear();
             for successor in block.terminator.successors() {
                 if !block.is_cleanup && body.basic_blocks[successor].is_cleanup {
                     continue;
                 }
                 next_out.union(&live_in[successor]);
             }
-            let mut next_in = next_out.clone();
+            next_in.clone_from(&next_out);
             transfer_block_liveness_backward(block, &mut next_in);
             if live_out[bb] != next_out || live_in[bb] != next_in {
-                live_out[bb] = next_out;
-                live_in[bb] = next_in;
+                live_out[bb].clone_from(&next_out);
+                live_in[bb].clone_from(&next_in);
                 changed = true;
             }
+        }
+        if !analysis.has_backedge {
+            break;
         }
         if !changed {
             break;
@@ -624,7 +629,7 @@ pub(super) fn mark_live_obligations(body: &Body<'_>, analysis: &mut AnalysisStat
     }
 }
 
-pub(super) fn mark_thread_id_branches(body: &Body<'_>, analysis: &mut AnalysisState) {
+pub(super) fn mark_thread_id_branches(body: &Body<'_>, analysis: &mut AnalysisState<'_>) {
     if analysis.domains.thread_id.is_empty() {
         return;
     }

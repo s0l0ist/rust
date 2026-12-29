@@ -1,7 +1,7 @@
 //! Queries for checking whether a type implements one of a few common traits.
 
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::fx::FxHashSet;
+use rustc_data_structures::fx::FxHashMap;
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::query::Providers;
 use rustc_middle::middle::preempt::PreemptTyProps;
@@ -58,167 +58,225 @@ fn is_send_raw<'tcx>(
 
 fn preempt_ty_props<'tcx>(tcx: TyCtxt<'tcx>, root_ty: Ty<'tcx>) -> PreemptTyProps {
     let env = TypingEnv::fully_monomorphized();
-    let mut props = PreemptTyProps::EMPTY;
+    match root_ty.kind() {
+        ty::Bool
+        | ty::Char
+        | ty::Int(_)
+        | ty::Uint(_)
+        | ty::Float(_)
+        | ty::Str
+        | ty::Never
+        | ty::FnDef(..)
+        | ty::Foreign(..) => return PreemptTyProps::EMPTY,
+        ty::RawPtr(..) => return PreemptTyProps::CONTAINS_PTR_OR_REF,
+        ty::FnPtr(..) => {
+            return PreemptTyProps::CONTAINS_PTR_OR_REF.union(PreemptTyProps::CONTAINS_FN_PTR);
+        }
+        ty::Dynamic(..) => {
+            let mut props = PreemptTyProps::CONTAINS_PTR_OR_REF;
+            if !root_ty.is_preempt_send(tcx, env) {
+                props.insert(PreemptTyProps::OWNS_DYN);
+            }
+            return props;
+        }
+        ty::Ref(_, inner, mutbl) => {
+            let mut props = PreemptTyProps::CONTAINS_PTR_OR_REF;
+            if inner.preempt_ty_props(tcx).contains(PreemptTyProps::CONTAINS_FN_PTR) {
+                props.insert(PreemptTyProps::CONTAINS_FN_PTR);
+            }
+            if mutbl == ty::Mutability::Not && !root_ty.is_preempt_send(tcx, env) {
+                props.insert(PreemptTyProps::CONTAINS_NON_SEND_SHARED_REF);
+            }
+            return props;
+        }
+        ty::Pat(inner, _) => return inner.preempt_ty_props(tcx),
+        ty::Array(inner, _) | ty::Slice(inner) => {
+            let props = inner.preempt_ty_props(tcx);
+            return PreemptTyProps::from_bits_truncate(
+                props.bits() & !PreemptTyProps::IS_REFCOUNT_WRAPPER.bits(),
+            );
+        }
+        ty::Tuple(elems) => {
+            let mut props = PreemptTyProps::EMPTY;
+            for elem in elems.iter() {
+                props.insert(elem.preempt_ty_props(tcx));
+            }
+            return PreemptTyProps::from_bits_truncate(
+                props.bits() & !PreemptTyProps::IS_REFCOUNT_WRAPPER.bits(),
+            );
+        }
+        _ => {}
+    }
 
-    if preempt_ty_owns_dyn(tcx, env, root_ty) {
-        props.insert(PreemptTyProps::OWNS_DYN);
-    }
-    if preempt_ty_contains_ptr_or_ref(tcx, env, root_ty) {
-        props.insert(PreemptTyProps::CONTAINS_PTR_OR_REF);
-    }
-    if preempt_ty_contains_fn_ptr(tcx, env, root_ty) {
-        props.insert(PreemptTyProps::CONTAINS_FN_PTR);
-    }
+    let mut props = PreemptTyProps::EMPTY;
     if preempt_ty_is_refcount_wrapper(tcx, env, root_ty, 0) {
         props.insert(PreemptTyProps::IS_REFCOUNT_WRAPPER);
     }
-    if preempt_ty_contains_non_send_shared_ref(tcx, env, root_ty) {
-        props.insert(PreemptTyProps::CONTAINS_NON_SEND_SHARED_REF);
-    }
-
+    props.insert(preempt_ty_walk_structural(tcx, env, root_ty));
     props
 }
 
 const PREEMPT_TYPE_WALK_LIMIT: usize = 1024;
+const MODE_OWNS_DYN: u8 = 1 << 0;
+const MODE_PTR_OR_REF: u8 = 1 << 1;
+const MODE_FN_PTR: u8 = 1 << 2;
+const MODE_NON_SEND_SHARED_REF: u8 = 1 << 3;
+const MODE_ALL: u8 =
+    MODE_OWNS_DYN | MODE_PTR_OR_REF | MODE_FN_PTR | MODE_NON_SEND_SHARED_REF;
 
-fn preempt_ty_owns_dyn<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, root_ty: Ty<'tcx>) -> bool {
-    let mut pending = vec![root_ty];
-    let mut seen: FxHashSet<Ty<'tcx>> = FxHashSet::default();
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
+fn set_mode_props(props: &mut PreemptTyProps, remaining: &mut u8, mask: u8) {
+    if mask & MODE_OWNS_DYN != 0 {
+        props.insert(PreemptTyProps::OWNS_DYN);
+    }
+    if mask & MODE_PTR_OR_REF != 0 {
+        props.insert(PreemptTyProps::CONTAINS_PTR_OR_REF);
+    }
+    if mask & MODE_FN_PTR != 0 {
+        props.insert(PreemptTyProps::CONTAINS_FN_PTR);
+    }
+    if mask & MODE_NON_SEND_SHARED_REF != 0 {
+        props.insert(PreemptTyProps::CONTAINS_NON_SEND_SHARED_REF);
+    }
+    *remaining &= !mask;
+}
+
+fn preempt_ty_walk_structural<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    root_ty: Ty<'tcx>,
+) -> PreemptTyProps {
+    let mut props = PreemptTyProps::EMPTY;
+    let mut remaining = MODE_ALL;
+    let mut pending = vec![(root_ty, MODE_ALL)];
+    let mut seen: FxHashMap<Ty<'tcx>, u8> = FxHashMap::default();
+
+    while let Some((cur, mode)) = pending.pop() {
+        let want = mode & remaining;
+        if want == 0 {
             continue;
         }
-        if seen.len() > PREEMPT_TYPE_WALK_LIMIT {
-            return true;
+        let entry = seen.entry(cur).or_insert(0);
+        let todo = want & !*entry;
+        if todo == 0 {
+            continue;
         }
+        *entry |= todo;
+        if seen.len() > PREEMPT_TYPE_WALK_LIMIT {
+            let rest = remaining;
+            set_mode_props(&mut props, &mut remaining, rest);
+            break;
+        }
+
         match cur.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Never
+            | ty::FnDef(..)
+            | ty::Foreign(..) => {}
             ty::Dynamic(..) => {
-                if !cur.is_preempt_send(tcx, env) {
-                    return true;
+                if todo & MODE_PTR_OR_REF != 0 {
+                    set_mode_props(&mut props, &mut remaining, MODE_PTR_OR_REF);
+                }
+                if todo & MODE_OWNS_DYN != 0 && !cur.is_preempt_send(tcx, env) {
+                    set_mode_props(&mut props, &mut remaining, MODE_OWNS_DYN);
                 }
             }
-            ty::Ref(..) | ty::RawPtr(..) => {}
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() {
-                    continue;
+            ty::FnPtr(..) => {
+                set_mode_props(&mut props, &mut remaining, todo & (MODE_PTR_OR_REF | MODE_FN_PTR));
+            }
+            ty::RawPtr(..) => {
+                if todo & MODE_PTR_OR_REF != 0 {
+                    set_mode_props(&mut props, &mut remaining, MODE_PTR_OR_REF);
                 }
-                if adt.is_box()
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
+            }
+            ty::Ref(_, inner, mutbl) => {
+                if todo & MODE_PTR_OR_REF != 0 {
+                    set_mode_props(&mut props, &mut remaining, MODE_PTR_OR_REF);
+                }
+                if todo & MODE_NON_SEND_SHARED_REF != 0
+                    && mutbl == ty::Mutability::Not
+                    && !cur.is_preempt_send(tcx, env)
                 {
-                    if let Some(elem) = args.types().next() {
-                        pending.push(elem);
+                    set_mode_props(&mut props, &mut remaining, MODE_NON_SEND_SHARED_REF);
+                }
+                if todo & MODE_FN_PTR != 0 && remaining & MODE_FN_PTR != 0 {
+                    pending.push((inner, MODE_FN_PTR));
+                }
+            }
+            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => {
+                pending.push((inner, todo));
+            }
+            ty::Tuple(elems) => {
+                for elem in elems.iter() {
+                    pending.push((elem, todo));
+                }
+            }
+            ty::Closure(_, args) | ty::Coroutine(_, args) | ty::CoroutineClosure(_, args) => {
+                let child_mode = todo & (MODE_PTR_OR_REF | MODE_FN_PTR);
+                if child_mode != 0 {
+                    for arg_ty in args.types() {
+                        pending.push((arg_ty, child_mode));
                     }
-                    continue;
                 }
-                for field in adt.all_fields() {
-                    let Ok(field_ty) = tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    else {
-                        return true;
-                    };
-                    pending.push(field_ty);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn preempt_ty_contains_ptr_or_ref<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    root_ty: Ty<'tcx>,
-) -> bool {
-    let mut pending = vec![root_ty];
-    let mut seen: FxHashSet<Ty<'tcx>> = FxHashSet::default();
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        if seen.len() > PREEMPT_TYPE_WALK_LIMIT {
-            return true;
-        }
-        match cur.kind() {
-            ty::RawPtr(..) | ty::Ref(..) | ty::Dynamic(..) | ty::FnPtr(..) => return true,
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Closure(_, args) | ty::Coroutine(_, args) | ty::CoroutineClosure(_, args) => {
-                pending.extend(args.types());
             }
             ty::Adt(adt, args) => {
                 if adt.is_phantom_data() {
                     continue;
                 }
-                if adt.is_box()
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Vec, adt.did())
-                    || tcx.is_lang_item(adt.did(), LangItem::NonNull)
-                {
-                    return true;
+                let did = adt.did();
+                let is_box_rc_arc = adt.is_box()
+                    || tcx.is_diagnostic_item(sym::Rc, did)
+                    || tcx.is_diagnostic_item(sym::Arc, did);
+                let is_vec = tcx.is_diagnostic_item(sym::Vec, did);
+                let is_non_null = tcx.is_lang_item(did, LangItem::NonNull);
+                let is_raw_waker_vtable = tcx.crate_name(did.krate) == sym::core
+                    && tcx
+                        .opt_item_name(did)
+                        .is_some_and(|name| name.as_str() == "RawWakerVTable");
+                let mut field_mode = todo;
+                if field_mode & MODE_PTR_OR_REF != 0 && (is_box_rc_arc || is_vec || is_non_null) {
+                    set_mode_props(&mut props, &mut remaining, MODE_PTR_OR_REF);
+                    field_mode &= !MODE_PTR_OR_REF;
                 }
-                for field in adt.all_fields() {
-                    let Ok(field_ty) = tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    else {
-                        return true;
-                    };
-                    pending.push(field_ty);
+                if field_mode & MODE_OWNS_DYN != 0 && is_box_rc_arc {
+                    if let Some(elem) = args.types().next() {
+                        pending.push((elem, MODE_OWNS_DYN));
+                    }
+                    field_mode &= !MODE_OWNS_DYN;
+                }
+                if is_non_null || is_raw_waker_vtable {
+                    field_mode &= !MODE_FN_PTR;
+                }
+                if adt.is_union() {
+                    field_mode &= !MODE_NON_SEND_SHARED_REF;
+                }
+                field_mode &= remaining;
+                if field_mode != 0 {
+                    for field in adt.all_fields() {
+                        let Ok(field_ty) =
+                            tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
+                        else {
+                            set_mode_props(&mut props, &mut remaining, field_mode);
+                            break;
+                        };
+                        if !field_ty.is_primitive_ty() {
+                            pending.push((field_ty, field_mode));
+                        }
+                    }
                 }
             }
             _ => {}
         }
+        if remaining == 0 {
+            break;
+        }
     }
-    false
-}
 
-fn preempt_ty_contains_fn_ptr<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    root_ty: Ty<'tcx>,
-) -> bool {
-    let mut pending = vec![root_ty];
-    let mut seen: FxHashSet<Ty<'tcx>> = FxHashSet::default();
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        if seen.len() > PREEMPT_TYPE_WALK_LIMIT {
-            return true;
-        }
-        match cur.kind() {
-            ty::FnPtr(..) => return true,
-            ty::Ref(_, inner, _) => pending.push(inner),
-            ty::RawPtr(..) => {}
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Closure(_, args) | ty::Coroutine(_, args) | ty::CoroutineClosure(_, args) => {
-                pending.extend(args.types());
-            }
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data()
-                    || tcx.is_lang_item(adt.did(), LangItem::NonNull)
-                    || (tcx.crate_name(adt.did().krate) == sym::core
-                        && tcx
-                            .opt_item_name(adt.did())
-                            .is_some_and(|name| name.as_str() == "RawWakerVTable"))
-                {
-                    continue;
-                }
-                for field in adt.all_fields() {
-                    let Ok(field_ty) = tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    else {
-                        return true;
-                    };
-                    pending.push(field_ty);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    props
 }
 
 fn preempt_ty_is_refcount_adt<'tcx>(tcx: TyCtxt<'tcx>, adt: ty::AdtDef<'tcx>) -> bool {
@@ -262,46 +320,6 @@ fn preempt_ty_is_refcount_wrapper<'tcx>(
         }
     }
     found_refcount_wrapper
-}
-
-fn preempt_ty_contains_non_send_shared_ref<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    root_ty: Ty<'tcx>,
-) -> bool {
-    let mut pending = vec![root_ty];
-    let mut seen: FxHashSet<Ty<'tcx>> = FxHashSet::default();
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        if seen.len() > PREEMPT_TYPE_WALK_LIMIT {
-            return true;
-        }
-        match cur.kind() {
-            ty::Ref(_, _, ty::Mutability::Not) => {
-                if !cur.is_preempt_send(tcx, env) {
-                    return true;
-                }
-            }
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() || adt.is_union() {
-                    continue;
-                }
-                for field in adt.all_fields() {
-                    let Ok(field_ty) = tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    else {
-                        return true;
-                    };
-                    pending.push(field_ty);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn is_unpin_raw<'tcx>(tcx: TyCtxt<'tcx>, query: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {

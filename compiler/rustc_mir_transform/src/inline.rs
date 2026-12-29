@@ -524,10 +524,10 @@ fn body_has_direct_preempt_hazard<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) ->
         TerminatorKind::Call { func, .. } => {
             let func_ty = func.ty(&body.local_decls, tcx);
             if let ty::FnDef(did, _) = func_ty.kind() {
-                !crate::preempt::solver::def_id_is_pure_intrinsic(tcx, did)
-                    && (tcx.is_foreign_item(did)
-                        || preempt_root_kind(tcx, did).is_some()
-                        || !func_ty.fn_sig_abi(tcx).is_rustic_abi())
+                (tcx.is_foreign_item(did)
+                    || preempt_root_kind(tcx, did).is_some()
+                    || !func_ty.fn_sig_abi(tcx).is_rustic_abi())
+                    && !crate::preempt::solver::def_id_is_pure_intrinsic(tcx, did)
             } else {
                 false
             }

@@ -39,8 +39,13 @@ impl<'tcx> Deref for MaybeOwnedBody<'tcx> {
     }
 }
 
+#[inline]
+fn instance_needs_mir_instantiation<'tcx>(instance: Instance<'tcx>) -> bool {
+    instance.args.non_erasable_generics().next().is_some()
+}
+
 fn instance_body<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> MaybeOwnedBody<'tcx> {
-    if instance.args.is_empty() {
+    if !instance_needs_mir_instantiation(instance) {
         MaybeOwnedBody::Borrowed(tcx.instance_mir(instance.def))
     } else {
         MaybeOwnedBody::Owned(fully_monomorphized_body(tcx, instance))
@@ -153,8 +158,7 @@ fn discover_root_scc<'tcx>(
     root: Instance<'tcx>,
     root_callees: &[Instance<'tcx>],
 ) -> Option<Vec<Instance<'tcx>>> {
-    let root_refs_local = instance_references_crate(root, LOCAL_CRATE);
-    let root_only_stdlib = instance_only_references_stdlib(tcx, root);
+    let anchor = deepest_crate_in_instance(tcx, root);
     let can_expand = |instance: Instance<'tcx>| -> bool {
         if matches!(
             instance.def,
@@ -165,22 +169,22 @@ fn discover_root_scc<'tcx>(
         ) {
             return false;
         }
-        if root_refs_local && !instance_references_crate(instance, LOCAL_CRATE) {
-            return false;
-        }
-        if !root_refs_local && !root_only_stdlib && instance_only_references_stdlib(tcx, instance) {
-            return false;
-        }
-        true
+        leaf_summary(tcx, instance).is_none() && instance_can_reach_crate(tcx, instance, anchor)
     };
 
+    if !root_callees.iter().any(|&callee| callee == root || can_expand(callee)) {
+        return None;
+    }
+
     let mut visited = FxHashSet::default();
+    let mut seen = FxHashSet::default();
     let mut stack = Vec::new();
     let mut root_in_cycle = false;
     for &callee in root_callees {
         if callee == root {
             root_in_cycle = true;
-        } else if can_expand(callee) && visited.insert(callee) {
+        } else if seen.insert(callee) && can_expand(callee) {
+            visited.insert(callee);
             stack.push(callee);
         }
     }
@@ -188,7 +192,8 @@ fn discover_root_scc<'tcx>(
         for &callee in tcx.preempt_direct_callees(node) {
             if callee == root {
                 root_in_cycle = true;
-            } else if can_expand(callee) && visited.insert(callee) {
+            } else if seen.insert(callee) && can_expand(callee) {
+                visited.insert(callee);
                 stack.push(callee);
             }
         }
@@ -310,7 +315,7 @@ fn compute_preempt_mono_summary_inner<'tcx>(
         return super::analysis::analyze_summary(tcx, root, &body, &FxHashMap::default());
     }
 
-    let Some(mut component) = discover_root_scc(tcx, root, root_callees) else {
+    let Some(component) = discover_root_scc(tcx, root, root_callees) else {
         // Acyclic singleton SCC: delegate every direct callee to the cached
         // `preempt_mono_summary` query and analyze `root` once.
         let mut summaries =
@@ -332,8 +337,45 @@ fn compute_preempt_mono_summary_inner<'tcx>(
         return super::analysis::analyze_summary(tcx, root, &body, &summaries);
     };
 
-    // Cyclic SCC containing `root`: resolve all callees outside the SCC via
-    // the cached query and iterate only over the SCC members.
+    if component.len() > 1 {
+        let canonical_rep = component
+            .iter()
+            .copied()
+            .min_by_key(|&member| instance_sort_key(tcx, member))
+            .unwrap_or(root);
+        let scc_summaries = tcx.preempt_scc_summaries(canonical_rep);
+        if let Some(&(_, summary)) = scc_summaries.iter().find(|&&(member, _)| member == root) {
+            return summary;
+        }
+    }
+
+    solve_scc_component(tcx, component)
+        .into_iter()
+        .find_map(|(member, summary)| (member == root).then_some(summary))
+        .unwrap_or_else(|| PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata))
+}
+
+pub(crate) fn compute_preempt_scc_summaries<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    canonical_rep: Instance<'tcx>,
+) -> &'tcx [(Instance<'tcx>, PreemptSummary)] {
+    if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
+        return &[];
+    }
+    let rep_callees = tcx.preempt_direct_callees(canonical_rep);
+    let Some(component) = discover_root_scc(tcx, canonical_rep, rep_callees) else {
+        return &[];
+    };
+    let solved = solve_scc_component(tcx, component);
+    tcx.arena.alloc_from_iter(solved)
+}
+
+fn solve_scc_component<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut component: Vec<Instance<'tcx>>,
+) -> Vec<(Instance<'tcx>, PreemptSummary)> {
+    // Cyclic SCC: resolve all callees outside the SCC via the cached query
+    // and iterate only over the SCC members once.
     component.sort_by_cached_key(|&instance| instance_sort_key(tcx, instance));
     let in_scc: FxHashSet<_> = component.iter().copied().collect();
     let mut summaries = FxHashMap::default();
@@ -377,6 +419,7 @@ fn compute_preempt_mono_summary_inner<'tcx>(
             } else {
                 summaries[member]
             };
+            let next = strip_refcount_drop_release(tcx, *member, next);
             if summaries.get(member).copied() != Some(next) {
                 summaries.insert(*member, next);
                 changed = true;
@@ -388,7 +431,7 @@ fn compute_preempt_mono_summary_inner<'tcx>(
             let mut summary =
                 PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall);
             summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
-            summaries.insert(member, summary);
+            summaries.insert(member, strip_refcount_drop_release(tcx, member, summary));
         }
     } else {
         for (member, _, _, boundary) in &member_data {
@@ -398,10 +441,18 @@ fn compute_preempt_mono_summary_inner<'tcx>(
             }
         }
     }
-    summaries
-        .get(&root)
-        .copied()
-        .unwrap_or_else(|| PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata))
+    component
+        .into_iter()
+        .map(|member| {
+            let summary = summaries
+                .get(&member)
+                .copied()
+                .unwrap_or_else(|| {
+                    PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata)
+                });
+            (member, strip_refcount_drop_release(tcx, member, summary))
+        })
+        .collect()
 }
 
 pub(crate) fn compute_preempt_codegen_summaries<'tcx>(
@@ -434,8 +485,10 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
                 == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
             let mut callees = callback_instances(tcx, instance);
-            callees.sort_by_cached_key(|&callee| instance_sort_key(tcx, callee));
-            callees.dedup();
+            dedup_instances(&mut callees);
+            if callees.len() > 1 {
+                callees.sort_by_cached_key(|&callee| instance_sort_key(tcx, callee));
+            }
             return tcx.arena.alloc_from_iter(callees);
         } else {
             return &[];
@@ -449,12 +502,19 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
 
     let env = TypingEnv::fully_monomorphized();
     let raw_body = tcx.instance_mir(instance.def);
+    let needs_inst = instance_needs_mir_instantiation(instance);
     let mut callees = Vec::new();
+    let mut seen_func_tys = FxHashSet::default();
+    let mut seen_drop_tys = FxHashSet::default();
     for block in raw_body.basic_blocks.iter() {
         match &block.terminator.kind {
             TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. } => {
-                let mut func_ty = func.ty(&raw_body.local_decls, tcx);
-                if !instance.args.is_empty() {
+                let raw_func_ty = func.ty(&raw_body.local_decls, tcx);
+                if !seen_func_tys.insert(raw_func_ty) {
+                    continue;
+                }
+                let mut func_ty = raw_func_ty;
+                if needs_inst {
                     func_ty = instance.instantiate_mir_and_normalize_erasing_regions(
                         tcx,
                         env,
@@ -469,22 +529,52 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
                 }
             }
             TerminatorKind::Drop { place, .. } => {
-                let mut drop_ty = place.ty(raw_body, tcx).ty;
-                if !instance.args.is_empty() {
+                let raw_drop_ty = place.ty(raw_body, tcx).ty;
+                if raw_drop_ty.is_primitive_ty()
+                    || matches!(
+                        raw_drop_ty.kind(),
+                        ty::Ref(..) | ty::RawPtr(..) | ty::FnDef(..) | ty::FnPtr(..)
+                    )
+                    || !seen_drop_tys.insert(raw_drop_ty)
+                {
+                    continue;
+                }
+                let mut drop_ty = raw_drop_ty;
+                if needs_inst {
                     drop_ty = instance.instantiate_mir_and_normalize_erasing_regions(
                         tcx,
                         env,
                         ty::EarlyBinder::bind(tcx, drop_ty),
                     );
                 }
-                callees.push(Instance::resolve_drop_glue(tcx, drop_ty));
+                if drop_ty.needs_drop(tcx, env) {
+                    callees.push(Instance::resolve_drop_glue(tcx, drop_ty));
+                }
             }
             _ => {}
         }
     }
-    callees.sort_by_cached_key(|&callee| instance_sort_key(tcx, callee));
-    callees.dedup();
+    dedup_instances(&mut callees);
+    if callees.len() > 1 {
+        callees.sort_by_cached_key(|&callee| instance_sort_key(tcx, callee));
+    }
     tcx.arena.alloc_from_iter(callees)
+}
+
+fn dedup_instances<'tcx>(instances: &mut Vec<Instance<'tcx>>) {
+    if instances.len() <= 16 {
+        let mut index = 0;
+        while index < instances.len() {
+            if instances[..index].contains(&instances[index]) {
+                instances.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    } else {
+        let mut seen = FxHashSet::with_capacity_and_hasher(instances.len(), Default::default());
+        instances.retain(|instance| seen.insert(*instance));
+    }
 }
 
 pub(crate) fn compute_preempt_export_summary<'tcx>(
@@ -507,12 +597,15 @@ pub(crate) fn fully_monomorphized_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
 ) -> Body<'tcx> {
+    if !instance_needs_mir_instantiation(instance) {
+        return tcx.instance_mir(instance.def).clone();
+    }
     let env = TypingEnv::fully_monomorphized();
-    let body = tcx.instance_mir(instance.def);
+    let body = tcx.instance_mir(instance.def).clone();
     instance.instantiate_mir_and_normalize_erasing_regions(
         tcx,
         env,
-        ty::EarlyBinder::bind(tcx, body.clone()),
+        ty::EarlyBinder::bind(tcx, body),
     )
 }
 
@@ -524,28 +617,128 @@ fn instance_sort_key<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Finge
     })
 }
 
-fn instance_references_crate<'tcx>(instance: Instance<'tcx>, krate: CrateNum) -> bool {
-    if instance.def_id().krate == krate {
+pub(crate) fn compute_preempt_local_crate_deps<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    _: rustc_middle::query::LocalCrate,
+) -> &'tcx [CrateNum] {
+    let mut crates = tcx.crates(()).to_vec();
+    crates.sort_unstable();
+    crates.dedup();
+    tcx.arena.alloc_from_iter(crates)
+}
+
+fn crate_can_reach(tcx: TyCtxt<'_>, from: CrateNum, target: CrateNum) -> bool {
+    from == target
+        || from == LOCAL_CRATE
+        || (target != LOCAL_CRATE && tcx.preempt_crate_deps(from).binary_search(&target).is_ok())
+}
+
+fn crate_dep_depth(tcx: TyCtxt<'_>, krate: CrateNum) -> usize {
+    if krate == LOCAL_CRATE {
+        usize::MAX
+    } else {
+        tcx.preempt_crate_deps(krate).len()
+    }
+}
+
+fn consider_deepest_crate(
+    tcx: TyCtxt<'_>,
+    krate: CrateNum,
+    deepest: &mut CrateNum,
+    deepest_depth: &mut usize,
+) -> bool {
+    if krate == LOCAL_CRATE {
+        return true;
+    }
+    let depth = crate_dep_depth(tcx, krate);
+    if depth > *deepest_depth || (depth == *deepest_depth && krate > *deepest) {
+        *deepest = krate;
+        *deepest_depth = depth;
+    }
+    false
+}
+
+fn deepest_crate_in_instance<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> CrateNum {
+    let mut deepest = instance.def_id().krate;
+    let mut deepest_depth = crate_dep_depth(tcx, deepest);
+    if deepest == LOCAL_CRATE {
+        return LOCAL_CRATE;
+    }
+    for arg in instance.args.iter() {
+        for inner in arg.walk() {
+            if let ty::GenericArgKind::Type(ty) = inner.kind() {
+                let found_local = match ty.kind() {
+                    ty::Adt(adt, _) => consider_deepest_crate(
+                        tcx, adt.did().krate, &mut deepest, &mut deepest_depth,
+                    ),
+                    ty::FnDef(did, _)
+                    | ty::Closure(did, _)
+                    | ty::CoroutineClosure(did, _)
+                    | ty::Coroutine(did, _)
+                    | ty::CoroutineWitness(did, _)
+                    | ty::Foreign(did) => {
+                        consider_deepest_crate(tcx, did.krate, &mut deepest, &mut deepest_depth)
+                    }
+                    ty::Dynamic(preds, _) => {
+                        if let Some(did) = preds.principal_def_id()
+                            && consider_deepest_crate(
+                                tcx, did.krate, &mut deepest, &mut deepest_depth,
+                            )
+                        {
+                            return LOCAL_CRATE;
+                        }
+                        for did in preds.auto_traits() {
+                            if consider_deepest_crate(
+                                tcx, did.krate, &mut deepest, &mut deepest_depth,
+                            ) {
+                                return LOCAL_CRATE;
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                if found_local {
+                    return LOCAL_CRATE;
+                }
+            }
+        }
+    }
+    deepest
+}
+
+fn instance_can_reach_crate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    target: CrateNum,
+) -> bool {
+    if crate_can_reach(tcx, instance.def_id().krate, target) {
         return true;
     }
     for arg in instance.args.iter() {
         for inner in arg.walk() {
             match inner.kind() {
                 ty::GenericArgKind::Type(ty) => match ty.kind() {
-                    ty::Adt(adt, _) if adt.did().krate == krate => return true,
+                    ty::Adt(adt, _) if crate_can_reach(tcx, adt.did().krate, target) => {
+                        return true;
+                    }
                     ty::FnDef(did, _)
                     | ty::Closure(did, _)
                     | ty::CoroutineClosure(did, _)
                     | ty::Coroutine(did, _)
                     | ty::CoroutineWitness(did, _)
                     | ty::Foreign(did)
-                        if did.krate == krate =>
+                        if crate_can_reach(tcx, did.krate, target) =>
                     {
                         return true;
                     }
                     ty::Dynamic(preds, _) => {
-                        if preds.principal_def_id().is_some_and(|did| did.krate == krate)
-                            || preds.auto_traits().any(|did| did.krate == krate)
+                        if preds
+                            .principal_def_id()
+                            .is_some_and(|did| crate_can_reach(tcx, did.krate, target))
+                            || preds
+                                .auto_traits()
+                                .any(|did| crate_can_reach(tcx, did.krate, target))
                         {
                             return true;
                         }
@@ -553,66 +746,16 @@ fn instance_references_crate<'tcx>(instance: Instance<'tcx>, krate: CrateNum) ->
                     ty::Alias(..) | ty::Param(..) => return true,
                     _ => {}
                 },
-                ty::GenericArgKind::Const(constant) => {
-                    if matches!(constant.kind(), ty::ConstKind::Alias(..)) {
-                        return true;
-                    }
-                }
-                ty::GenericArgKind::Lifetime(_) => {}
-            }
-        }
-    }
-    false
-}
-
-fn is_stdlib_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
-    matches!(
-        tcx.crate_name(krate).as_str(),
-        "core" | "alloc" | "std" | "compiler_builtins" | "panic_unwind" | "panic_abort" | "libc"
-    )
-}
-
-fn instance_only_references_stdlib<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
-    if !is_stdlib_crate(tcx, instance.def_id().krate) {
-        return false;
-    }
-    for arg in instance.args.iter() {
-        for inner in arg.walk() {
-            match inner.kind() {
-                ty::GenericArgKind::Type(ty) => match ty.kind() {
-                    ty::Adt(adt, _) if !is_stdlib_crate(tcx, adt.did().krate) => return false,
-                    ty::FnDef(did, _)
-                    | ty::Closure(did, _)
-                    | ty::CoroutineClosure(did, _)
-                    | ty::Coroutine(did, _)
-                    | ty::CoroutineWitness(did, _)
-                    | ty::Foreign(did)
-                        if !is_stdlib_crate(tcx, did.krate) =>
-                    {
-                        return false;
-                    }
-                    ty::Dynamic(preds, _) => {
-                        if preds
-                            .principal_def_id()
-                            .is_some_and(|did| !is_stdlib_crate(tcx, did.krate))
-                            || preds.auto_traits().any(|did| !is_stdlib_crate(tcx, did.krate))
-                        {
-                            return false;
-                        }
-                    }
-                    ty::Alias(..) | ty::Param(..) => return false,
-                    _ => {}
-                },
                 ty::GenericArgKind::Const(constant)
                     if matches!(constant.kind(), ty::ConstKind::Alias(..)) =>
                 {
-                    return false;
+                    return true;
                 }
                 _ => {}
             }
         }
     }
-    true
+    false
 }
 
 fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<PreemptSummary> {
@@ -874,8 +1017,13 @@ pub(crate) fn lookup_drop_glue_has_unacquired_release<'tcx>(
         return summary.flags.contains(SummaryFlags::HAS_UNACQUIRED_RELEASE);
     }
 
-    let root_refs_local = instance_references_crate(current_root, LOCAL_CRATE);
-    let root_only_stdlib = instance_only_references_stdlib(tcx, current_root);
+    let anchor = deepest_crate_in_instance(tcx, current_root);
+    if !instance_can_reach_crate(tcx, drop_inst, anchor) {
+        return tcx
+            .preempt_mono_summary(drop_inst)
+            .flags
+            .contains(SummaryFlags::HAS_UNACQUIRED_RELEASE);
+    }
     let can_expand = |instance: Instance<'tcx>| {
         if matches!(
             instance.def,
@@ -886,23 +1034,15 @@ pub(crate) fn lookup_drop_glue_has_unacquired_release<'tcx>(
         ) {
             return false;
         }
-        if root_refs_local && !instance_references_crate(instance, LOCAL_CRATE) {
-            return false;
-        }
-        if !root_refs_local && !root_only_stdlib && instance_only_references_stdlib(tcx, instance) {
-            return false;
-        }
-        true
+        leaf_summary(tcx, instance).is_none() && instance_can_reach_crate(tcx, instance, anchor)
     };
 
     let mut pending = vec![(drop_inst, 0usize)];
     let mut visited = FxHashSet::default();
+    visited.insert(drop_inst);
     while let Some((instance, depth)) = pending.pop() {
         if instance == current_root {
             return false;
-        }
-        if !visited.insert(instance) {
-            continue;
         }
         if visited.len() > 128 || depth >= 12 {
             return false;
@@ -911,7 +1051,7 @@ pub(crate) fn lookup_drop_glue_has_unacquired_release<'tcx>(
             if callee == current_root {
                 return false;
             }
-            if can_expand(callee) && !visited.contains(&callee) {
+            if visited.insert(callee) && can_expand(callee) {
                 pending.push((callee, depth + 1));
             }
         }

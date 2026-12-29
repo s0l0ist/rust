@@ -316,6 +316,19 @@ provide! { tcx, def_id, other, cdata,
             PreemptSummary::requires_caller(cause)
         })
     }
+    preempt_crate_deps => {
+        let mut deps: Vec<CrateNum> = Vec::new();
+        for dep in cdata.dependencies() {
+            if dep == cdata.cnum || dep == LOCAL_CRATE {
+                continue;
+            }
+            deps.push(dep);
+            deps.extend_from_slice(tcx.preempt_crate_deps(dep));
+        }
+        deps.sort_unstable();
+        deps.dedup();
+        tcx.arena.alloc_from_iter(deps)
+    }
     opaque_ty_origin => { table }
     assumed_wf_types_for_rpitit => { table }
     collect_return_position_impl_trait_in_trait_tys => {

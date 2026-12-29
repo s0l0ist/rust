@@ -1196,12 +1196,32 @@ impl<'tcx> Ty<'tcx> {
         tcx: TyCtxt<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
     ) -> bool {
-        self.is_trivially_preempt_guard_free()
-            || (tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
-                && {
-                    let ty = tcx.erase_and_anonymize_regions(self);
-                    tcx.is_preempt_guard_free_raw(typing_env.as_query_input(ty))
-                })
+        if self.is_trivially_preempt_guard_free() {
+            return true;
+        }
+        if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
+            return false;
+        }
+        if let ty::Adt(adt, args) = self.kind() {
+            let did = adt.did();
+            if tcx.is_lang_item(did, ty::LangItem::NonNull)
+                || tcx.is_diagnostic_item(sym::String, did)
+            {
+                return true;
+            }
+            if tcx.is_lang_item(did, ty::LangItem::Pin)
+                || tcx.is_lang_item(did, ty::LangItem::Poll)
+                || tcx.is_diagnostic_item(sym::Option, did)
+            {
+                return args.type_at(0).is_preempt_guard_free(tcx, typing_env);
+            }
+            if tcx.is_diagnostic_item(sym::Result, did) {
+                return args.type_at(0).is_preempt_guard_free(tcx, typing_env)
+                    && args.type_at(1).is_preempt_guard_free(tcx, typing_env);
+            }
+        }
+        let ty = tcx.erase_and_anonymize_regions(self);
+        tcx.is_preempt_guard_free_raw(typing_env.as_query_input(ty))
     }
 
     /// Checks whether values of this type implement `PreemptValue`.
@@ -1212,10 +1232,34 @@ impl<'tcx> Ty<'tcx> {
         if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
             return self.is_trivially_preempt_value_inner(false);
         }
-        self.is_trivially_preempt_value() || {
-            let ty = tcx.erase_and_anonymize_regions(self);
-            tcx.is_preempt_value_raw(typing_env.as_query_input(ty))
+        if self.is_trivially_preempt_value() {
+            return true;
         }
+        match self.kind() {
+            ty::Ref(_, inner, _) => return inner.is_preempt_value(tcx, typing_env),
+            ty::Adt(adt, args) => {
+                let did = adt.did();
+                if tcx.is_lang_item(did, ty::LangItem::NonNull) {
+                    return false;
+                }
+                if tcx.is_diagnostic_item(sym::String, did) {
+                    return true;
+                }
+                if tcx.is_lang_item(did, ty::LangItem::Pin)
+                    || tcx.is_lang_item(did, ty::LangItem::Poll)
+                    || tcx.is_diagnostic_item(sym::Option, did)
+                {
+                    return args.type_at(0).is_preempt_value(tcx, typing_env);
+                }
+                if tcx.is_diagnostic_item(sym::Result, did) {
+                    return args.type_at(0).is_preempt_value(tcx, typing_env)
+                        && args.type_at(1).is_preempt_value(tcx, typing_env);
+                }
+            }
+            _ => {}
+        }
+        let ty = tcx.erase_and_anonymize_regions(self);
+        tcx.is_preempt_value_raw(typing_env.as_query_input(ty))
     }
 
     /// Checks whether values of this type implement `Send` for preemption analysis.

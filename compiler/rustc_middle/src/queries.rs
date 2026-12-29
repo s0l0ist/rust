@@ -2854,9 +2854,22 @@ rustc_queries! {
         separate_provide_extern
     }
 
+    /// Sorted deduplicated transitive crate dependencies used to prune preemption SCC walks.
+    query preempt_crate_deps(_: CrateNum) -> &'tcx [CrateNum] {
+        desc { "collecting transitive crate dependencies for preemption analysis" }
+        separate_provide_extern
+    }
+
     /// Analyze a concrete monomorphized instance for preemption effects.
     query preempt_mono_summary(key: ty::Instance<'tcx>) -> PreemptSummary {
         desc { "analyzing preemption effects for `{}`", key }
+    }
+
+    /// Solve all members of a mutually-recursive preemption SCC once, keyed by its canonical representative.
+    query preempt_scc_summaries(
+        key: ty::Instance<'tcx>,
+    ) -> &'tcx [(ty::Instance<'tcx>, PreemptSummary)] {
+        desc { "solving preemption SCC summaries for `{}`", key }
     }
 
     query preempt_direct_callees(key: ty::Instance<'tcx>) -> &'tcx [ty::Instance<'tcx>] {

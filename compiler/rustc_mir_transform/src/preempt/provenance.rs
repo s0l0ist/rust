@@ -11,8 +11,9 @@ use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::{Span, Spanned, sym};
+use smallvec::SmallVec;
 
-use super::analysis::{AnalysisState, args_instance, mark_deferred};
+use super::analysis::{AnalysisState, DropReleaseCache, args_instance, mark_deferred};
 use super::compose::compose_direct_call;
 use super::domains::{
     AbstractState, PointerOrigin, constant_global_static_target, def_id_is_ptr_addr,
@@ -22,7 +23,6 @@ use super::domains::{
     ty_owns_dyn,
 };
 use super::intrinsics::call_atomic_ordering_flags;
-use super::solver::drop_ty_has_unacquired_release;
 use super::sync_locks::ty_is_excluded_refcount_wrapper;
 
 macro_rules! mark_local {
@@ -266,15 +266,14 @@ pub(super) fn try_fast_path_summary<'tcx>(
             TerminatorKind::InlineAsm { .. } | TerminatorKind::TailCall { .. } => return None,
             TerminatorKind::Drop { place, .. } if !block.is_cleanup => {
                 let drop_ty = place.ty(body, tcx).ty;
-                if drop_ty_has_unacquired_release(tcx, env, drop_ty, instance, summaries) {
-                    return None;
-                }
                 if drop_ty.needs_drop(tcx, env) {
                     let drop_instance = Instance::resolve_drop_glue(tcx, drop_ty);
                     let Some(drop_summary) = summaries.get(&drop_instance).copied() else {
                         return None;
                     };
-                    if drop_summary.body_effect != BodyEffect::Preemptible {
+                    if drop_summary.body_effect != BodyEffect::Preemptible
+                        || drop_summary.flags.contains(SummaryFlags::HAS_UNACQUIRED_RELEASE)
+                    {
                         return None;
                     }
                     if drop_summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL) {
@@ -388,17 +387,18 @@ fn is_local_obligation_active(
 }
 
 fn collect_active_obligations(
-    origins: &IndexVec<Local, PointerOrigin>,
+    tls_origins: &DenseBitSet<Local>,
     guards: &DenseBitSet<Local>,
-    fields: &IndexVec<Local, u64>,
+    dirty_fields: &DenseBitSet<Local>,
+    active_scratch: &mut DenseBitSet<Local>,
     out: &mut Vec<Local>,
 ) {
+    active_scratch.clear();
+    active_scratch.union(tls_origins);
+    active_scratch.union(guards);
+    active_scratch.union(dirty_fields);
     out.clear();
-    for local in origins.indices() {
-        if is_local_obligation_active(origins, guards, fields, local) {
-            out.push(local);
-        }
-    }
+    out.extend(active_scratch.iter());
 }
 
 fn push_unique_local(vec: &mut Vec<Local>, local: Local) {
@@ -413,7 +413,7 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
     instance: Instance<'tcx>,
     body: &Body<'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) {
     let local_count = body.local_decls.len();
     let blocks = body.basic_blocks.len();
@@ -424,6 +424,20 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
     let mut origin_scratch = IndexVec::from_elem_n(PointerOrigin::SafePrivate, local_count);
     let mut guard_scratch = DenseBitSet::new_empty(local_count);
     let mut fields_scratch = IndexVec::from_elem_n(0u64, local_count);
+    let mut dirty_origins_scratch = DenseBitSet::new_empty(local_count);
+    let mut tls_origins_scratch = DenseBitSet::new_empty(local_count);
+    let mut dirty_fields_scratch = DenseBitSet::new_empty(local_count);
+    let mut active_scratch = DenseBitSet::new_empty(local_count);
+    let mut initial_dirty_origins = DenseBitSet::new_empty(local_count);
+    let mut initial_dirty_fields = DenseBitSet::new_empty(local_count);
+    for local in analysis.initial_origin.indices() {
+        if analysis.initial_origin[local] != PointerOrigin::SafePrivate {
+            initial_dirty_origins.insert(local);
+        }
+        if analysis.initial_guard_fields[local] != 0 {
+            initial_dirty_fields.insert(local);
+        }
+    }
     let mut before_term_obligations = Vec::new();
     let mut after_term_obligations = Vec::new();
     let mut sparse_origin = Vec::new();
@@ -432,7 +446,8 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
 
     let mut converged = false;
     for _ in 0..16 {
-        let mut sweep_changed = false;
+        let mut meta_changed = false;
+        let mut flow_changed = false;
         for &bb in &rpo {
             let block = &body.basic_blocks[bb];
             if block.is_cleanup {
@@ -440,38 +455,91 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
             }
 
             if bb == START_BLOCK {
-                origin_scratch.clone_from(&analysis.initial_origin);
+                while let Some(local) = dirty_origins_scratch.iter().next() {
+                    clear_origin(
+                        &mut origin_scratch,
+                        &mut dirty_origins_scratch,
+                        &mut tls_origins_scratch,
+                        local,
+                    );
+                }
+                dirty_origins_scratch.clear();
+                tls_origins_scratch.clear();
+                for local in initial_dirty_origins.iter() {
+                    set_origin(
+                        &mut origin_scratch,
+                        &mut dirty_origins_scratch,
+                        &mut tls_origins_scratch,
+                        local,
+                        analysis.initial_origin[local],
+                    );
+                }
                 guard_scratch.clone_from(&analysis.initial_guard);
-                fields_scratch.clone_from(&analysis.initial_guard_fields);
+                while let Some(local) = dirty_fields_scratch.iter().next() {
+                    set_guard_fields(&mut fields_scratch, &mut dirty_fields_scratch, local, 0);
+                }
+                for local in initial_dirty_fields.iter() {
+                    set_guard_fields(
+                        &mut fields_scratch,
+                        &mut dirty_fields_scratch,
+                        local,
+                        analysis.initial_guard_fields[local],
+                    );
+                }
             } else {
-                origin_scratch.raw.fill(PointerOrigin::SafePrivate);
+                while let Some(local) = dirty_origins_scratch.iter().next() {
+                    clear_origin(
+                        &mut origin_scratch,
+                        &mut dirty_origins_scratch,
+                        &mut tls_origins_scratch,
+                        local,
+                    );
+                }
                 guard_scratch.clear();
-                fields_scratch.raw.fill(0);
+                while let Some(local) = dirty_fields_scratch.iter().next() {
+                    set_guard_fields(&mut fields_scratch, &mut dirty_fields_scratch, local, 0);
+                }
             }
             for &pred in &predecessors[bb] {
                 if body.basic_blocks[pred].is_cleanup {
                     continue;
                 }
                 for &(local, origin) in &flow.block_origin_out[pred] {
-                    origin_scratch[local] = origin_scratch[local].max(origin);
+                    set_origin(
+                        &mut origin_scratch,
+                        &mut dirty_origins_scratch,
+                        &mut tls_origins_scratch,
+                        local,
+                        origin,
+                    );
                 }
                 for &local in &flow.block_guard_out[pred] {
                     guard_scratch.insert(local);
                 }
                 for &(local, mask) in &flow.block_guard_fields_out[pred] {
-                    fields_scratch[local] |= mask;
+                    let merged_mask = fields_scratch[local] | mask;
+                    set_guard_fields(
+                        &mut fields_scratch,
+                        &mut dirty_fields_scratch,
+                        local,
+                        merged_mask,
+                    );
                 }
             }
 
             std::mem::swap(&mut analysis.domains.ptr_origin, &mut origin_scratch);
             std::mem::swap(&mut analysis.domains.guard_owned, &mut guard_scratch);
             std::mem::swap(&mut analysis.current_guard_fields, &mut fields_scratch);
+            std::mem::swap(&mut analysis.dirty_origins, &mut dirty_origins_scratch);
+            std::mem::swap(&mut analysis.tls_origins, &mut tls_origins_scratch);
+            std::mem::swap(&mut analysis.dirty_fields, &mut dirty_fields_scratch);
 
             flow.block_obligation_defined[bb].clear();
             collect_active_obligations(
-                &analysis.domains.ptr_origin,
+                &analysis.tls_origins,
                 &analysis.domains.guard_owned,
-                &analysis.current_guard_fields,
+                &analysis.dirty_fields,
+                &mut active_scratch,
                 &mut flow.block_obligation_in[bb],
             );
 
@@ -485,7 +553,7 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
                             &analysis.current_guard_fields,
                             dst.local,
                         );
-                        sweep_changed |= transfer_assignment(
+                        meta_changed |= transfer_assignment(
                             tcx,
                             env,
                             instance,
@@ -518,7 +586,7 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
                                 local,
                             )
                         });
-                        sweep_changed |= transfer_copy_nonoverlapping(
+                        meta_changed |= transfer_copy_nonoverlapping(
                             tcx, env, instance, body, copy, summaries, analysis,
                         );
                         if let Some(local) = dst_local
@@ -534,25 +602,37 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
                         }
                     }
                     StatementKind::StorageDead(local) | StatementKind::StorageLive(local) => {
-                        analysis.domains.ptr_origin[*local] = PointerOrigin::SafePrivate;
+                        clear_origin(
+                            &mut analysis.domains.ptr_origin,
+                            &mut analysis.dirty_origins,
+                            &mut analysis.tls_origins,
+                            *local,
+                        );
                         analysis.domains.guard_owned.remove(*local);
-                        analysis.current_guard_fields[*local] = 0;
+                        set_guard_fields(
+                            &mut analysis.current_guard_fields,
+                            &mut analysis.dirty_fields,
+                            *local,
+                            0,
+                        );
                     }
                     _ => {}
                 }
             }
 
             collect_active_obligations(
-                &analysis.domains.ptr_origin,
+                &analysis.tls_origins,
                 &analysis.domains.guard_owned,
-                &analysis.current_guard_fields,
+                &analysis.dirty_fields,
+                &mut active_scratch,
                 &mut before_term_obligations,
             );
-            sweep_changed |= transfer_terminator(tcx, env, instance, body, bb, block, summaries, analysis);
+            meta_changed |= transfer_terminator(tcx, env, instance, body, bb, block, summaries, analysis);
             collect_active_obligations(
-                &analysis.domains.ptr_origin,
+                &analysis.tls_origins,
                 &analysis.domains.guard_owned,
-                &analysis.current_guard_fields,
+                &analysis.dirty_fields,
+                &mut active_scratch,
                 &mut after_term_obligations,
             );
             for &local in &after_term_obligations {
@@ -568,8 +648,18 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
             if let TerminatorKind::Drop { place, .. } = &block.terminator.kind {
                 if place.projection.is_empty() {
                     analysis.domains.guard_owned.remove(place.local);
-                    analysis.domains.ptr_origin[place.local] = PointerOrigin::SafePrivate;
-                    analysis.current_guard_fields[place.local] = 0;
+                    clear_origin(
+                        &mut analysis.domains.ptr_origin,
+                        &mut analysis.dirty_origins,
+                        &mut analysis.tls_origins,
+                        place.local,
+                    );
+                    set_guard_fields(
+                        &mut analysis.current_guard_fields,
+                        &mut analysis.dirty_fields,
+                        place.local,
+                        0,
+                    );
                 } else if let Some(field) = exact_top_level_field(body, *place)
                     && field < 63
                 {
@@ -582,34 +672,35 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
                         field,
                         summaries,
                         &mut analysis.current_guard_fields,
+                        &mut analysis.dirty_fields,
                         &mut analysis.domains.guard_owned,
                         &mut analysis.domains.ptr_origin,
+                        &mut analysis.dirty_origins,
+                        &mut analysis.tls_origins,
+                        DropReleaseCache::new(&analysis.drop_release_cache),
                     );
                 }
             }
 
             collect_active_obligations(
-                &analysis.domains.ptr_origin,
+                &analysis.tls_origins,
                 &analysis.domains.guard_owned,
-                &analysis.current_guard_fields,
+                &analysis.dirty_fields,
+                &mut active_scratch,
                 &mut flow.block_obligation_out[bb],
             );
 
             sparse_origin.clear();
-            for (local, &origin) in analysis.domains.ptr_origin.iter_enumerated() {
-                if origin != PointerOrigin::SafePrivate {
-                    sparse_origin.push((local, origin));
-                }
+            for local in analysis.dirty_origins.iter() {
+                sparse_origin.push((local, analysis.domains.ptr_origin[local]));
             }
             sparse_guard.clear();
             for local in analysis.domains.guard_owned.iter() {
                 sparse_guard.push(local);
             }
             sparse_fields.clear();
-            for (local, &mask) in analysis.current_guard_fields.iter_enumerated() {
-                if mask != 0 {
-                    sparse_fields.push((local, mask));
-                }
+            for local in analysis.dirty_fields.iter() {
+                sparse_fields.push((local, analysis.current_guard_fields[local]));
             }
 
             if flow.block_origin_out[bb] != sparse_origin
@@ -619,57 +710,95 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
                 flow.block_origin_out[bb].clone_from(&sparse_origin);
                 flow.block_guard_out[bb].clone_from(&sparse_guard);
                 flow.block_guard_fields_out[bb].clone_from(&sparse_fields);
-                sweep_changed = true;
+                flow_changed = true;
             }
 
             std::mem::swap(&mut analysis.domains.ptr_origin, &mut origin_scratch);
             std::mem::swap(&mut analysis.domains.guard_owned, &mut guard_scratch);
             std::mem::swap(&mut analysis.current_guard_fields, &mut fields_scratch);
+            std::mem::swap(&mut analysis.dirty_origins, &mut dirty_origins_scratch);
+            std::mem::swap(&mut analysis.tls_origins, &mut tls_origins_scratch);
+            std::mem::swap(&mut analysis.dirty_fields, &mut dirty_fields_scratch);
         }
-        if !sweep_changed {
+        if !meta_changed && (!flow_changed || !analysis.has_backedge) {
             converged = true;
             break;
         }
     }
 
     if !converged {
-        origin_scratch.clone_from(&analysis.initial_origin);
+        while let Some(local) = dirty_origins_scratch.iter().next() {
+            clear_origin(
+                &mut origin_scratch,
+                &mut dirty_origins_scratch,
+                &mut tls_origins_scratch,
+                local,
+            );
+        }
+        for local in initial_dirty_origins.iter() {
+            set_origin(
+                &mut origin_scratch,
+                &mut dirty_origins_scratch,
+                &mut tls_origins_scratch,
+                local,
+                analysis.initial_origin[local],
+            );
+        }
         guard_scratch.clone_from(&analysis.initial_guard);
-        fields_scratch.raw.fill(0);
+        while let Some(local) = dirty_fields_scratch.iter().next() {
+            set_guard_fields(&mut fields_scratch, &mut dirty_fields_scratch, local, 0);
+        }
+        for local in initial_dirty_fields.iter() {
+            set_guard_fields(
+                &mut fields_scratch,
+                &mut dirty_fields_scratch,
+                local,
+                analysis.initial_guard_fields[local],
+            );
+        }
         for &bb in &rpo {
             if body.basic_blocks[bb].is_cleanup {
                 continue;
             }
             for &(local, origin) in &flow.block_origin_out[bb] {
-                origin_scratch[local] = origin_scratch[local].max(origin);
+                set_origin(
+                    &mut origin_scratch,
+                    &mut dirty_origins_scratch,
+                    &mut tls_origins_scratch,
+                    local,
+                    origin,
+                );
             }
             for &local in &flow.block_guard_out[bb] {
                 guard_scratch.insert(local);
             }
             for &(local, mask) in &flow.block_guard_fields_out[bb] {
-                fields_scratch[local] |= mask;
+                let merged_mask = fields_scratch[local] | mask;
+                set_guard_fields(
+                    &mut fields_scratch,
+                    &mut dirty_fields_scratch,
+                    local,
+                    merged_mask,
+                );
             }
         }
         sparse_origin.clear();
-        for (local, &origin) in origin_scratch.iter_enumerated() {
-            if origin != PointerOrigin::SafePrivate {
-                sparse_origin.push((local, origin));
-            }
+        for local in dirty_origins_scratch.iter() {
+            sparse_origin.push((local, origin_scratch[local]));
         }
         sparse_guard.clear();
         for local in guard_scratch.iter() {
             sparse_guard.push(local);
         }
         sparse_fields.clear();
-        for (local, &mask) in fields_scratch.iter_enumerated() {
-            if mask != 0 {
-                sparse_fields.push((local, mask));
-            }
+        for local in dirty_fields_scratch.iter() {
+            sparse_fields.push((local, fields_scratch[local]));
         }
         collect_active_obligations(
-            &origin_scratch,
+            &tls_origins_scratch,
             &guard_scratch,
-            &fields_scratch,
+            &dirty_fields_scratch,
+            &mut active_scratch,
             &mut after_term_obligations,
         );
         for &bb in &rpo {
@@ -686,7 +815,12 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
     }
 
     flow.any_obligation = false;
-    analysis.domains.ptr_origin[RETURN_PLACE] = PointerOrigin::SafePrivate;
+    clear_origin(
+        &mut analysis.domains.ptr_origin,
+        &mut analysis.dirty_origins,
+        &mut analysis.tls_origins,
+        RETURN_PLACE,
+    );
     analysis.domains.guard_owned.remove(RETURN_PLACE);
     for &bb in &rpo {
         if body.basic_blocks[bb].is_cleanup {
@@ -702,8 +836,13 @@ pub(super) fn propagate_body_fixed_point<'tcx>(
             if let Some(&(_, origin)) =
                 flow.block_origin_out[bb].iter().find(|&&(local, _)| local == RETURN_PLACE)
             {
-                analysis.domains.ptr_origin[RETURN_PLACE] =
-                    analysis.domains.ptr_origin[RETURN_PLACE].max(origin);
+                set_origin(
+                    &mut analysis.domains.ptr_origin,
+                    &mut analysis.dirty_origins,
+                    &mut analysis.tls_origins,
+                    RETURN_PLACE,
+                    origin,
+                );
             }
             if flow.block_has_guard_out(bb, RETURN_PLACE) {
                 analysis.domains.guard_owned.insert(RETURN_PLACE);
@@ -753,15 +892,21 @@ fn clear_guard_field<'tcx>(
     local: Local,
     field: usize,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    guard_fields: &mut IndexVec<Local, u64>,
+    fields: &mut IndexVec<Local, u64>,
+    dirty_fields: &mut DenseBitSet<Local>,
     guard_owned: &mut DenseBitSet<Local>,
-    ptr_origin: &mut IndexVec<Local, PointerOrigin>,
+    origins: &mut IndexVec<Local, PointerOrigin>,
+    dirty_origins: &mut DenseBitSet<Local>,
+    tls_origins: &mut DenseBitSet<Local>,
+    analysis: DropReleaseCache<'_, 'tcx>,
 ) {
-    let has_tls_origin = ptr_origin[local] == PointerOrigin::Tls;
-    if guard_fields[local] == ALL_FIELDS || (guard_fields[local] == 0 && guard_owned.contains(local))
+    let has_tls_origin = origins[local] == PointerOrigin::Tls;
+    let current_fields = fields[local];
+    let remaining = if current_fields == ALL_FIELDS
+        || (current_fields == 0 && guard_owned.contains(local))
     {
         let container_ty = body.local_decls[local].ty.peel_refs();
-        let mut check_siblings = |siblings: &mut dyn Iterator<Item = Option<Ty<'tcx>>>| {
+        let check_siblings = |siblings: &mut dyn Iterator<Item = Option<Ty<'tcx>>>| {
             let mut remaining = 0u64;
             for (idx, sibling_ty) in siblings.enumerate() {
                 if idx == field {
@@ -773,7 +918,9 @@ fn clear_guard_field<'tcx>(
                 };
                 let sibling_clean = sibling_ty.is_preempt_guard_free(tcx, env)
                     && (!has_tls_origin || sibling_ty.is_preempt_value(tcx, env))
-                    && !drop_ty_has_unacquired_release(tcx, env, sibling_ty, instance, summaries);
+                    && !analysis.drop_ty_has_unacquired_release(
+                        tcx, env, sibling_ty, instance, summaries,
+                    );
                 if !sibling_clean {
                     if idx >= 63 {
                         remaining = ALL_FIELDS;
@@ -782,7 +929,7 @@ fn clear_guard_field<'tcx>(
                     remaining |= 1u64 << idx;
                 }
             }
-            guard_fields[local] = remaining;
+            remaining
         };
         match container_ty.kind() {
             ty::Adt(adt, args) if adt.is_struct() => {
@@ -791,20 +938,21 @@ fn clear_guard_field<'tcx>(
                     .fields
                     .iter()
                     .map(|sibling| tcx.try_normalize_erasing_regions(env, sibling.ty(tcx, args)).ok());
-                check_siblings(&mut iter);
+                check_siblings(&mut iter)
             }
             ty::Tuple(elems) => {
                 let mut iter = elems.iter().map(Some);
-                check_siblings(&mut iter);
+                check_siblings(&mut iter)
             }
-            _ => {}
+            _ => current_fields,
         }
     } else {
-        guard_fields[local] &= !(1u64 << field);
-    }
-    if guard_fields[local] == 0 {
+        current_fields & !(1u64 << field)
+    };
+    set_guard_fields(fields, dirty_fields, local, remaining);
+    if remaining == 0 {
         guard_owned.remove(local);
-        ptr_origin[local] = PointerOrigin::SafePrivate;
+        clear_origin(origins, dirty_origins, tls_origins, local);
     }
 }
 
@@ -817,6 +965,7 @@ fn flow_place_has_guard<'tcx>(
     fields: &IndexVec<Local, u64>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
     state: &AbstractState,
+    analysis: &DropReleaseCache<'_, 'tcx>,
 ) -> bool {
     if !state.place_has_guard(tcx, env, body, place) {
         return false;
@@ -833,7 +982,7 @@ fn flow_place_has_guard<'tcx>(
     }
     let projected_ty = place.ty(body, tcx).ty;
     !(projected_ty.is_preempt_guard_free(tcx, env)
-        && !drop_ty_has_unacquired_release(tcx, env, projected_ty, instance, summaries))
+        && !analysis.drop_ty_has_unacquired_release(tcx, env, projected_ty, instance, summaries))
 }
 
 fn flow_place_origin(
@@ -897,9 +1046,10 @@ fn flow_operand_has_guard<'tcx>(
     fields: &IndexVec<Local, u64>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
     state: &AbstractState,
+    analysis: &DropReleaseCache<'_, 'tcx>,
 ) -> bool {
     if let Some(place) = operand.place() {
-        flow_place_has_guard(tcx, env, instance, body, place, fields, summaries, state)
+        flow_place_has_guard(tcx, env, instance, body, place, fields, summaries, state, analysis)
     } else {
         state.operand_has_guard(tcx, env, body, operand)
     }
@@ -914,9 +1064,10 @@ fn flow_rvalue_has_guard<'tcx>(
     fields: &IndexVec<Local, u64>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
     state: &AbstractState,
+    analysis: &DropReleaseCache<'_, 'tcx>,
 ) -> bool {
     let operand_has = |operand: &Operand<'tcx>| {
-        flow_operand_has_guard(tcx, env, instance, body, operand, fields, summaries, state)
+        flow_operand_has_guard(tcx, env, instance, body, operand, fields, summaries, state, analysis)
     };
     match value {
         Rvalue::Use(operand, _)
@@ -928,7 +1079,7 @@ fn flow_rvalue_has_guard<'tcx>(
         | Rvalue::RawPtr(_, place)
         | Rvalue::Reborrow(_, _, place)
         | Rvalue::CopyForDeref(place) => {
-            flow_place_has_guard(tcx, env, instance, body, *place, fields, summaries, state)
+            flow_place_has_guard(tcx, env, instance, body, *place, fields, summaries, state, analysis)
         }
         _ => false,
     }
@@ -1029,6 +1180,7 @@ fn flow_rvalue_field_mask<'tcx>(
     fields: &IndexVec<Local, u64>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
     state: &AbstractState,
+    analysis: &DropReleaseCache<'_, 'tcx>,
 ) -> u64 {
     if let Rvalue::Use(operand, _) | Rvalue::Cast(_, operand, _) = value
         && let Some(place) = operand.place()
@@ -1041,7 +1193,7 @@ fn flow_rvalue_field_mask<'tcx>(
         let mut mask = 0;
         for (index, operand) in operands.iter().enumerate() {
             let has_guard = flow_operand_has_guard(
-                tcx, env, instance, body, operand, fields, summaries, state,
+                tcx, env, instance, body, operand, fields, summaries, state, analysis,
             );
             let has_tls =
                 flow_operand_origin(tcx, env, body, operand, fields, state) == PointerOrigin::Tls;
@@ -1069,7 +1221,7 @@ pub(super) fn transfer_assignment<'tcx>(
     dst: Place<'tcx>,
     rvalue: &Rvalue<'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) -> bool {
     let state = &mut analysis.domains;
     let mut changed = false;
@@ -1156,6 +1308,7 @@ pub(super) fn transfer_assignment<'tcx>(
                                 &analysis.current_guard_fields,
                                 summaries,
                                 state,
+                                &DropReleaseCache::new(&analysis.drop_release_cache),
                             ));
                     if suppresses_guard_drop
                         || flow_operand_origin(
@@ -1286,25 +1439,48 @@ pub(super) fn transfer_assignment<'tcx>(
             if matches!(&**kind, AggregateKind::Adt(did, ..) if !tcx.adt_def(*did).is_enum())
     ) && !place_is_preempt_guard_free(tcx, env, body, dst, state);
     let value_guard = flow_rvalue_has_guard(
-        tcx, env, instance, body, rvalue, &analysis.current_guard_fields, summaries, state,
-    );
-    let value_field_mask = flow_rvalue_field_mask(
-        tcx, env, instance, body, rvalue, &analysis.current_guard_fields, summaries, state,
+        tcx,
+        env,
+        instance,
+        body,
+        rvalue,
+        &analysis.current_guard_fields,
+        summaries,
+        state,
+        &DropReleaseCache::new(&analysis.drop_release_cache),
     );
     let promoted_guard = dst.projection.is_empty()
         && analysis.promoted_guard_defs.contains(&(bb, dst.local));
     let next_guard = constructs_guard || value_guard || promoted_guard;
+    let value_field_mask = if dst.projection.is_empty()
+        && !promoted_guard
+        && (next_guard || next_origin == PointerOrigin::Tls)
+    {
+        flow_rvalue_field_mask(
+            tcx,
+            env,
+            instance,
+            body,
+            rvalue,
+            &analysis.current_guard_fields,
+            summaries,
+            state,
+            &DropReleaseCache::new(&analysis.drop_release_cache),
+        )
+    } else {
+        0
+    };
     if dst.projection.is_empty() {
-        state.ptr_origin[dst.local] = PointerOrigin::SafePrivate;
+        clear_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, dst.local);
         state.guard_owned.remove(dst.local);
-        analysis.current_guard_fields[dst.local] = 0;
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, dst.local, 0);
     }
     if next_guard {
         state.guard_owned.insert(dst.local);
         let targets = state.mut_ref_targets[dst.local].clone();
         targets.for_each(|target| {
             state.guard_owned.insert(target);
-            analysis.current_guard_fields[target] = ALL_FIELDS;
+            set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
         });
     }
     if constructs_guard
@@ -1389,12 +1565,12 @@ pub(super) fn transfer_assignment<'tcx>(
                 let targets = state.mut_ref_targets[dst.local].clone();
                 targets.for_each(|target| {
                     if next_origin == PointerOrigin::Tls {
-                        set_origin(state, target, PointerOrigin::Tls);
-                        analysis.current_guard_fields[target] = ALL_FIELDS;
+                        set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::Tls);
+                        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                     }
                     if next_guard {
                         state.guard_owned.insert(target);
-                        analysis.current_guard_fields[target] = ALL_FIELDS;
+                        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                     }
                 });
             }
@@ -1418,7 +1594,7 @@ pub(super) fn transfer_assignment<'tcx>(
             } else {
                 let targets = state.mut_ref_targets[dst.local].clone();
                 targets.for_each(|target| {
-                    set_origin(state, target, PointerOrigin::UnknownRaw);
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::UnknownRaw);
                 });
             }
         } else if matches!(
@@ -1441,19 +1617,19 @@ pub(super) fn transfer_assignment<'tcx>(
             }
         }
     }
-    set_origin(state, dst.local, next_origin);
+    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, dst.local, next_origin);
     if dst.projection.is_empty() {
         if next_guard || next_origin == PointerOrigin::Tls {
-            analysis.current_guard_fields[dst.local] =
-                if promoted_guard || value_field_mask == 0 { ALL_FIELDS } else { value_field_mask };
+            set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, dst.local, if promoted_guard || value_field_mask == 0 { ALL_FIELDS } else { value_field_mask });
         }
     } else if let Some(field) = top_level_field(body, dst) {
         if next_guard || next_origin == PointerOrigin::Tls {
-            analysis.current_guard_fields[dst.local] = if field >= 63 {
+            let mask = if field >= 63 {
                 ALL_FIELDS
             } else {
                 analysis.current_guard_fields[dst.local] | (1u64 << field)
             };
+            set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, dst.local, mask);
         } else if exact_top_level_field(body, dst).is_some() && field < 63 {
             clear_guard_field(
                 tcx,
@@ -1464,43 +1640,69 @@ pub(super) fn transfer_assignment<'tcx>(
                 field,
                 summaries,
                 &mut analysis.current_guard_fields,
+                &mut analysis.dirty_fields,
                 &mut state.guard_owned,
                 &mut state.ptr_origin,
+                &mut analysis.dirty_origins,
+                &mut analysis.tls_origins,
+                DropReleaseCache::new(&analysis.drop_release_cache),
             );
         }
     } else if next_guard || next_origin == PointerOrigin::Tls {
-        analysis.current_guard_fields[dst.local] = ALL_FIELDS;
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, dst.local, ALL_FIELDS);
     }
-    let targets = state.mut_ref_targets[dst.local].clone();
-    targets.for_each(|target| {
-        let origin = state.ptr_origin[dst.local];
-        set_origin(state, target, origin);
-        if origin == PointerOrigin::Tls {
-            analysis.current_guard_fields[target] = ALL_FIELDS;
-        }
-        if state.guard_owned.contains(dst.local) {
-            state.guard_owned.insert(target);
-            analysis.current_guard_fields[target] = ALL_FIELDS;
-        }
-    });
+    let dst_origin = state.ptr_origin[dst.local];
+    let dst_guarded = state.guard_owned.contains(dst.local);
+    if dst_origin != PointerOrigin::SafePrivate || dst_guarded {
+        let targets = state.mut_ref_targets[dst.local].clone();
+        targets.for_each(|target| {
+            set_origin(
+                &mut state.ptr_origin,
+                &mut analysis.dirty_origins,
+                &mut analysis.tls_origins,
+                target,
+                dst_origin,
+            );
+            if dst_origin == PointerOrigin::Tls {
+                set_guard_fields(
+                    &mut analysis.current_guard_fields,
+                    &mut analysis.dirty_fields,
+                    target,
+                    ALL_FIELDS,
+                );
+            }
+            if dst_guarded {
+                state.guard_owned.insert(target);
+                set_guard_fields(
+                    &mut analysis.current_guard_fields,
+                    &mut analysis.dirty_fields,
+                    target,
+                    ALL_FIELDS,
+                );
+            }
+        });
+    }
     if dst.projection.is_empty()
         && let Rvalue::Use(Operand::Move(src), _) = rvalue
         && src.projection.is_empty()
         && src.local != dst.local
     {
-        state.ptr_origin[src.local] = PointerOrigin::SafePrivate;
+        clear_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, src.local);
         state.guard_owned.remove(src.local);
-        analysis.current_guard_fields[src.local] = 0;
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, src.local, 0);
     }
-    let dst_has_deref = dst.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref));
-    let dst_has_raw_deref = state.place_has_raw_deref(tcx, body, dst);
-    if state.rvalue_has_raw_deref(tcx, body, rvalue) || dst_has_raw_deref {
+    if !analysis.unsafe_deref_blocks.contains(bb)
+        && (state.place_has_raw_deref(tcx, body, dst)
+            || state.rvalue_has_raw_deref(tcx, body, rvalue))
+    {
         analysis.unsafe_deref_blocks.insert(bb);
     }
-    if state.rvalue_has_tainted_deref(body, rvalue)
-        || (dst_has_deref
+    if !analysis.deferred[bb]
+        && (!analysis.dirty_origins.is_empty() || !state.guard_owned.is_empty())
+        && ((dst.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref))
             && (state.ptr_origin[dst.local] >= PointerOrigin::UnknownRaw
                 || state.guard_owned.contains(dst.local)))
+            || state.rvalue_has_tainted_deref(body, rvalue))
     {
         mark_deferred(
             bb,
@@ -1522,29 +1724,38 @@ pub(super) fn propagate_rvalue_sets<'tcx>(
     state: &mut AbstractState,
 ) -> bool {
     let mut changed = false;
-    if rvalue_uses_any(rvalue, &state.arg_derived) && state.arg_derived.insert(destination) {
+    if !state.arg_derived.is_empty()
+        && rvalue_uses_any(rvalue, &state.arg_derived)
+        && state.arg_derived.insert(destination)
+    {
         changed = true;
     }
-    if rvalue_uses_any(rvalue, &state.thread_id) && state.thread_id.insert(destination) {
+    if !state.thread_id.is_empty()
+        && rvalue_uses_any(rvalue, &state.thread_id)
+        && state.thread_id.insert(destination)
+    {
         changed = true;
     }
-    if rvalue_uses_any(rvalue, &state.exposed_arg_addr)
+    if !state.exposed_arg_addr.is_empty()
+        && rvalue_uses_any(rvalue, &state.exposed_arg_addr)
         && state.exposed_arg_addr.insert(destination)
     {
         changed = true;
     }
     let dependency_mask = rvalue_arg_dep_mask(rvalue, &state.arg_dep_masks);
-    if state.arg_dep_masks[destination] | dependency_mask != state.arg_dep_masks[destination] {
-        state.arg_dep_masks[destination] |= dependency_mask;
-        changed = true;
-    }
-    let targets = state.mut_ref_targets[destination].clone();
-    targets.for_each(|target| {
-        if state.arg_dep_masks[target] | dependency_mask != state.arg_dep_masks[target] {
-            state.arg_dep_masks[target] |= dependency_mask;
+    if dependency_mask != 0 {
+        if state.arg_dep_masks[destination] | dependency_mask != state.arg_dep_masks[destination] {
+            state.arg_dep_masks[destination] |= dependency_mask;
             changed = true;
         }
-    });
+        let targets = state.mut_ref_targets[destination].clone();
+        targets.for_each(|target| {
+            if state.arg_dep_masks[target] | dependency_mask != state.arg_dep_masks[target] {
+                state.arg_dep_masks[target] |= dependency_mask;
+                changed = true;
+            }
+        });
+    }
     if rvalue_is_global_static(tcx, rvalue, &state.global_static_locals)
         && state.global_static_locals.insert(destination)
     {
@@ -1558,12 +1769,56 @@ pub(super) fn propagate_rvalue_sets<'tcx>(
     changed
 }
 
-pub(super) fn set_origin(state: &mut AbstractState, local: Local, origin: PointerOrigin) -> bool {
-    if origin > state.ptr_origin[local] {
-        state.ptr_origin[local] = origin;
-        true
+#[inline]
+pub(super) fn set_origin(
+    origins: &mut IndexVec<Local, PointerOrigin>,
+    dirty_origins: &mut DenseBitSet<Local>,
+    tls_origins: &mut DenseBitSet<Local>,
+    local: Local,
+    origin: PointerOrigin,
+) -> bool {
+    let origin = origins[local].max(origin);
+    if origin == origins[local] {
+        return false;
+    }
+    origins[local] = origin;
+    if origin == PointerOrigin::SafePrivate {
+        dirty_origins.remove(local);
     } else {
-        false
+        dirty_origins.insert(local);
+    }
+    if origin == PointerOrigin::Tls {
+        tls_origins.insert(local);
+    } else {
+        tls_origins.remove(local);
+    }
+    true
+}
+
+#[inline]
+fn clear_origin(
+    origins: &mut IndexVec<Local, PointerOrigin>,
+    dirty_origins: &mut DenseBitSet<Local>,
+    tls_origins: &mut DenseBitSet<Local>,
+    local: Local,
+) {
+    origins[local] = PointerOrigin::SafePrivate;
+    dirty_origins.remove(local);
+    tls_origins.remove(local);
+}
+
+#[inline]
+fn set_guard_fields(
+    fields: &mut IndexVec<Local, u64>,
+    dirty_fields: &mut DenseBitSet<Local>,
+    local: Local,
+    mask: u64,
+) {
+    fields[local] = mask;
+    if mask == 0 {
+        dirty_fields.remove(local);
+    } else {
+        dirty_fields.insert(local);
     }
 }
 
@@ -1574,7 +1829,7 @@ pub(super) fn transfer_copy_nonoverlapping<'tcx>(
     body: &Body<'tcx>,
     copy: &CopyNonOverlapping<'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) -> bool {
     let source_origin = flow_operand_origin_deref(
         tcx, env, body, &copy.src, &analysis.current_guard_fields, &analysis.domains,
@@ -1582,6 +1837,7 @@ pub(super) fn transfer_copy_nonoverlapping<'tcx>(
     let source_guard = flow_operand_has_guard(
         tcx, env, instance, body, &copy.src, &analysis.current_guard_fields, summaries,
         &analysis.domains,
+        &DropReleaseCache::new(&analysis.drop_release_cache),
     )
         || copy.src.place().is_some_and(|place| {
             let source_is_projected_safe = !place.projection.is_empty()
@@ -1599,19 +1855,19 @@ pub(super) fn transfer_copy_nonoverlapping<'tcx>(
         return false;
     }
     let Some(destination) = copy.dst.place() else { return false };
-    set_origin(&mut analysis.domains, destination.local, source_origin);
+    set_origin(&mut analysis.domains.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, destination.local, source_origin);
     let targets = analysis.domains.mut_ref_targets[destination.local].clone();
     targets.for_each(|target| {
-        set_origin(&mut analysis.domains, target, source_origin);
+        set_origin(&mut analysis.domains.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, source_origin);
         if source_guard || source_origin == PointerOrigin::Tls {
-            analysis.current_guard_fields[target] = ALL_FIELDS;
+            set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
         }
     });
     if source_guard {
         analysis.domains.taint_target_with_guard(destination.local);
     }
     if source_guard || source_origin == PointerOrigin::Tls {
-        analysis.current_guard_fields[destination.local] = ALL_FIELDS;
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, destination.local, ALL_FIELDS);
     }
     false
 }
@@ -1624,7 +1880,7 @@ pub(super) fn transfer_terminator<'tcx>(
     bb: BasicBlock,
     block: &BasicBlockData<'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) -> bool {
     let span = block.terminator.source_info.span;
     match &block.terminator.kind {
@@ -1642,7 +1898,7 @@ pub(super) fn transfer_terminator<'tcx>(
         }
         TerminatorKind::Drop { place, .. } => {
             let dropped_ty = place.ty(body, tcx).ty;
-            let drop_has_sync_release = super::solver::drop_ty_has_unacquired_release(
+            let drop_has_sync_release = analysis.drop_ty_has_unacquired_release(
                 tcx, env, dropped_ty, instance, summaries,
             );
             if drop_has_sync_release && !ty_is_excluded_refcount_wrapper(tcx, env, dropped_ty) {
@@ -1688,7 +1944,7 @@ pub(super) fn transfer_call<'tcx>(
     destination: Place<'tcx>,
     diverges: bool,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
-    analysis: &mut AnalysisState,
+    analysis: &mut AnalysisState<'tcx>,
 ) -> bool {
     let call_metadata = analysis.call_metadata[bb];
     let state = &mut analysis.domains;
@@ -1702,33 +1958,25 @@ pub(super) fn transfer_call<'tcx>(
         ty::FnDef(def_id, _) => Some(def_id),
         _ => None,
     };
-    let resolved_callee = args_instance(tcx, body, func);
-    let noinline = def_id.is_some_and(|did| {
-        matches!(
-            tcx.def_kind(did),
-            rustc_hir::def::DefKind::Fn
-                | rustc_hir::def::DefKind::AssocFn
-                | rustc_hir::def::DefKind::Closure
-                | rustc_hir::def::DefKind::SyntheticCoroutineBody
-        ) && matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never)
-    });
+    let resolved_callee = call_metadata.resolved_callee;
+    let noinline = call_metadata.noinline;
     let indirect_call = def_id.is_none()
         || resolved_callee.is_some_and(|callee| matches!(callee.def, ty::InstanceKind::Virtual(..)));
     if indirect_call && !diverges && !noinline {
         analysis.has_loop_or_opaque_call = true;
     }
-    let is_intrinsic = def_id.is_some_and(|did| tcx.intrinsic(did).is_some())
-        || resolved_callee.is_some_and(|instance| {
-            matches!(instance.def, ty::InstanceKind::Intrinsic(..) | ty::InstanceKind::LlvmIntrinsic(..))
-        });
+    let is_intrinsic = call_metadata.is_intrinsic;
     let foreign_call = !is_intrinsic
         && (def_id.is_some_and(|did| tcx.is_foreign_item(did))
             || !func_ty.fn_sig_abi(tcx).is_rustic_abi());
     let mut changed = false;
     let destination_is_guard_free =
         place_is_preempt_guard_free(tcx, env, body, destination, state);
-    let destination_is_preempt_value =
-        place_is_preempt_value(tcx, env, body, destination, state);
+    let mut destination_is_preempt_value_cache: Option<bool> = None;
+    let mut destination_is_preempt_value = |state: &AbstractState| {
+        *destination_is_preempt_value_cache
+            .get_or_insert_with(|| place_is_preempt_value(tcx, env, body, destination, state))
+    };
     let pointer_from_global_nonfreeze = matches!(destination_ty.kind(), ty::RawPtr(..))
         && args.iter().any(|arg| {
             operand_is_global_static(tcx, &arg.node, &state.global_static_locals)
@@ -1736,17 +1984,18 @@ pub(super) fn transfer_call<'tcx>(
                     >= PointerOrigin::UnknownRaw
                     || !arg.node.ty(&body.local_decls, tcx).peel_refs().is_freeze(tcx, env))
         });
-    let is_rust_allocator = def_id.is_some_and(|did| {
-        tcx.codegen_fn_attrs(did).flags.intersects(
-            CodegenFnAttrFlags::ALLOCATOR
-                | CodegenFnAttrFlags::ALLOCATOR_ZEROED
-                | CodegenFnAttrFlags::REALLOCATOR,
-        )
-    });
+    let is_rust_allocator = foreign_call
+        && def_id.is_some_and(|did| {
+            tcx.codegen_fn_attrs(did).flags.intersects(
+                CodegenFnAttrFlags::ALLOCATOR
+                    | CodegenFnAttrFlags::ALLOCATOR_ZEROED
+                    | CodegenFnAttrFlags::REALLOCATOR,
+            )
+        });
     if destination.projection.is_empty() {
-        state.ptr_origin[destination.local] = PointerOrigin::SafePrivate;
+        clear_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, destination.local);
         state.guard_owned.remove(destination.local);
-        analysis.current_guard_fields[destination.local] = 0;
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, destination.local, 0);
     }
     let mut dest_got_obligation = false;
     let destination_origin = if !destination_is_guard_free {
@@ -1757,7 +2006,7 @@ pub(super) fn transfer_call<'tcx>(
     } else if pointer_from_global_nonfreeze
         || (foreign_call
             && !is_rust_allocator
-            && ((!destination_is_preempt_value
+            && ((!destination_is_preempt_value(state)
                 && ty_can_carry_unknown_raw(tcx, env, destination_ty))
                 || ty_contains_fn_ptr(tcx, destination_ty)))
     {
@@ -1765,7 +2014,7 @@ pub(super) fn transfer_call<'tcx>(
     } else {
         PointerOrigin::SafePrivate
     };
-    set_origin(state, destination.local, destination_origin);
+    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, destination.local, destination_origin);
     if destination.projection.is_empty()
         && analysis.promoted_guard_defs.contains(&(bb, destination.local))
     {
@@ -1773,12 +2022,12 @@ pub(super) fn transfer_call<'tcx>(
         dest_got_obligation = true;
     }
     if indirect_call
-        && ((!destination_is_preempt_value
+        && ((!destination_is_preempt_value(state)
             && ty_can_carry_unknown_raw(tcx, env, destination_ty))
             || matches!(destination_ty.kind(), ty::RawPtr(..))
             || ty_contains_fn_ptr(tcx, destination_ty))
     {
-        set_origin(state, destination.local, PointerOrigin::UnknownRaw);
+        set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, destination.local, PointerOrigin::UnknownRaw);
     }
 
     if diverges
@@ -1788,7 +2037,7 @@ pub(super) fn transfer_call<'tcx>(
                     == PointerOrigin::Tls
                     || flow_operand_has_guard(
                         tcx, env, instance, body, &arg.node, &analysis.current_guard_fields,
-                        summaries, state,
+                        summaries, state, &DropReleaseCache::new(&analysis.drop_release_cache),
                     ))
         })
     {
@@ -1810,7 +2059,7 @@ pub(super) fn transfer_call<'tcx>(
             .or_else(|| (!did.is_local()).then(|| tcx.preempt_export_summary(did)))
     });
     let mut effect = callee_summary.map(compose_direct_call);
-    let atomic_flags = def_id.and_then(|did| call_atomic_ordering_flags(tcx, body, did, args));
+    let atomic_flags = call_metadata.atomic_flags;
 
     if let Some(did) = def_id {
         analysis.has_thread_id |= preempt_root_kind(tcx, did)
@@ -1826,8 +2075,8 @@ pub(super) fn transfer_call<'tcx>(
                     && super::domains::ty_contains_ptr_or_ref(tcx, env, arg_ty)
                     && let Some(local) = arg.node.place().map(|place| place.local)
                 {
-                    set_origin(state, local, PointerOrigin::Tls);
-                    analysis.current_guard_fields[local] = ALL_FIELDS;
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, local, PointerOrigin::Tls);
+                    set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, local, ALL_FIELDS);
                 }
             }
         }
@@ -1893,7 +2142,7 @@ pub(super) fn transfer_call<'tcx>(
                     || (include_dyn && ty_owns_dyn(tcx, env, arg_ty))
                     || flow_operand_has_guard(
                         tcx, env, instance, body, &arg.node, &analysis.current_guard_fields,
-                        summaries, state,
+                        summaries, state, &DropReleaseCache::new(&analysis.drop_release_cache),
                     ));
             suppresses_guard_drop
                 || flow_operand_origin(tcx, env, body, &arg.node, &analysis.current_guard_fields, state)
@@ -2025,7 +2274,7 @@ pub(super) fn transfer_call<'tcx>(
                 analysis.guard_args_mask |= 1u64 << arg_index;
             }
         }
-        if closure_store && !destination_is_preempt_value && call_uses_arg {
+        if closure_store && !destination_is_preempt_value(state) && call_uses_arg {
             analysis.stores_arg_to_upvar = true;
             if call_returns_tls {
                 let arg_index = destination.local.index() - 1;
@@ -2043,12 +2292,12 @@ pub(super) fn transfer_call<'tcx>(
         let targets = state.mut_ref_targets[destination.local].clone();
         targets.for_each(|target| {
             if call_returns_tls {
-                set_origin(state, target, PointerOrigin::Tls);
-                analysis.current_guard_fields[target] = ALL_FIELDS;
+                set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::Tls);
+                set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
             }
             if call_returns_guard {
                 state.guard_owned.insert(target);
-                analysis.current_guard_fields[target] = ALL_FIELDS;
+                set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
             }
         });
     }
@@ -2146,6 +2395,9 @@ pub(super) fn transfer_call<'tcx>(
                 destination_ty,
                 state,
                 &analysis.current_guard_fields,
+                &mut analysis.dirty_origins,
+                &mut analysis.tls_origins,
+                &DropReleaseCache::new(&analysis.drop_release_cache),
                 summaries,
                 &mut analysis.locally_acquired_guards,
             );
@@ -2171,26 +2423,27 @@ pub(super) fn transfer_call<'tcx>(
             if destination.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref)) {
                 let targets = state.mut_ref_targets[destination.local].clone();
                 targets.for_each(|target| {
-                    set_origin(state, target, PointerOrigin::Tls);
-                    analysis.current_guard_fields[target] = ALL_FIELDS;
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::Tls);
+                    set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                 });
             } else {
-                set_origin(state, destination.local, PointerOrigin::Tls);
+                set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, destination.local, PointerOrigin::Tls);
                 dest_got_obligation = true;
             }
         }
         if call_effect.dest_gets_unknown_raw_origin
-            && ((!destination_is_preempt_value && ty_can_carry_unknown_raw(tcx, env, destination_ty))
+            && ((!destination_is_preempt_value(state)
+                && ty_can_carry_unknown_raw(tcx, env, destination_ty))
                 || matches!(destination_ty.kind(), ty::RawPtr(..))
                 || ty_contains_fn_ptr(tcx, destination_ty))
         {
             if destination.projection.iter().any(|elem| matches!(elem, ProjectionElem::Deref)) {
                 let targets = state.mut_ref_targets[destination.local].clone();
                 targets.for_each(|target| {
-                    set_origin(state, target, PointerOrigin::UnknownRaw);
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::UnknownRaw);
                 });
             } else {
-                set_origin(state, destination.local, PointerOrigin::UnknownRaw);
+                set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, destination.local, PointerOrigin::UnknownRaw);
             }
         }
         if call_effect.dest_gets_guard_owned {
@@ -2204,7 +2457,7 @@ pub(super) fn transfer_call<'tcx>(
                 let targets = state.mut_ref_targets[destination.local].clone();
                 targets.for_each(|target| {
                     state.taint_target_with_guard(target);
-                    analysis.current_guard_fields[target] = ALL_FIELDS;
+                    set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                 });
             } else {
                 state.taint_target_with_guard(destination.local);
@@ -2218,11 +2471,12 @@ pub(super) fn transfer_call<'tcx>(
             if call_effect.taint_unknown_raw_arg_mask & (1 << index) != 0
                 && let Some(place) = args[index].node.place()
             {
-                let mut tainted = vec![place.local];
+                let mut tainted = SmallVec::<[Local; 4]>::new();
+                tainted.push(place.local);
                 state.mut_ref_targets[place.local].for_each(|target| tainted.push(target));
                 tainted.extend(state.closure_upvars[place.local].iter().copied());
                 for target in tainted {
-                    set_origin(state, target, PointerOrigin::UnknownRaw);
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::UnknownRaw);
                     if target.index() >= 1
                         && target.index() <= body.arg_count
                         && matches!(
@@ -2244,13 +2498,14 @@ pub(super) fn transfer_call<'tcx>(
                 && let Some(place) = args[index].node.place()
             {
                 state.taint_target_with_guard(place.local);
-                analysis.current_guard_fields[place.local] = ALL_FIELDS;
-                let mut tainted = vec![place.local];
+                set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, place.local, ALL_FIELDS);
+                let mut tainted = SmallVec::<[Local; 4]>::new();
+                tainted.push(place.local);
                 state.mut_ref_targets[place.local].for_each(|target| tainted.push(target));
                 tainted.extend(state.closure_upvars[place.local].iter().copied());
                 for target in tainted {
                     state.taint_target_with_guard(target);
-                    analysis.current_guard_fields[target] = ALL_FIELDS;
+                    set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                     if target.index() >= 1 && target.index() <= body.arg_count {
                         let target_ty = body.local_decls[target].ty;
                         if matches!(
@@ -2271,12 +2526,13 @@ pub(super) fn transfer_call<'tcx>(
             if call_effect.taint_tls_arg_mask & (1 << index) != 0
                 && let Some(place) = args[index].node.place()
             {
-                let mut tainted = vec![place.local];
+                let mut tainted = SmallVec::<[Local; 4]>::new();
+                tainted.push(place.local);
                 state.mut_ref_targets[place.local].for_each(|target| tainted.push(target));
                 tainted.extend(state.closure_upvars[place.local].iter().copied());
                 for target in tainted {
-                    set_origin(state, target, PointerOrigin::Tls);
-                    analysis.current_guard_fields[target] = ALL_FIELDS;
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::Tls);
+                    set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                     if target.index() >= 1 && target.index() <= body.arg_count {
                         let target_ty = body.local_decls[target].ty;
                         if matches!(
@@ -2328,7 +2584,7 @@ pub(super) fn transfer_call<'tcx>(
             );
             let src_guard = flow_operand_has_guard(
                 tcx, env, instance, body, &args[0].node, &analysis.current_guard_fields,
-                summaries, state,
+                summaries, state, &DropReleaseCache::new(&analysis.drop_release_cache),
             )
                 || args[0].node.place().is_some_and(|place| {
                     let targets = state.mut_ref_targets[place.local].clone();
@@ -2339,12 +2595,12 @@ pub(super) fn transfer_call<'tcx>(
             if (src_origin == PointerOrigin::Tls || src_guard)
                 && let Some(place) = args[1].node.place()
             {
-                set_origin(state, place.local, src_origin);
-                analysis.current_guard_fields[place.local] = ALL_FIELDS;
+                set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, place.local, src_origin);
+                set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, place.local, ALL_FIELDS);
                 let targets = state.mut_ref_targets[place.local].clone();
                 targets.for_each(|target| {
-                    set_origin(state, target, src_origin);
-                    analysis.current_guard_fields[target] = ALL_FIELDS;
+                    set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, src_origin);
+                    set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
                 });
                 if src_guard {
                     state.taint_target_with_guard(place.local);
@@ -2410,15 +2666,15 @@ pub(super) fn transfer_call<'tcx>(
         );
     }
     if destination.projection.is_empty() {
-        analysis.current_guard_fields[destination.local] =
-            if dest_got_obligation { ALL_FIELDS } else { 0 };
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, destination.local, if dest_got_obligation { ALL_FIELDS } else { 0 });
     } else if let Some(field) = top_level_field(body, destination) {
         if dest_got_obligation {
-            analysis.current_guard_fields[destination.local] = if field >= 63 {
+            let mask = if field >= 63 {
                 ALL_FIELDS
             } else {
                 analysis.current_guard_fields[destination.local] | (1u64 << field)
             };
+            set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, destination.local, mask);
         } else if exact_top_level_field(body, destination).is_some() && field < 63 {
             clear_guard_field(
                 tcx,
@@ -2429,12 +2685,16 @@ pub(super) fn transfer_call<'tcx>(
                 field,
                 summaries,
                 &mut analysis.current_guard_fields,
+                &mut analysis.dirty_fields,
                 &mut state.guard_owned,
                 &mut state.ptr_origin,
+                &mut analysis.dirty_origins,
+                &mut analysis.tls_origins,
+                DropReleaseCache::new(&analysis.drop_release_cache),
             );
         }
     } else if dest_got_obligation {
-        analysis.current_guard_fields[destination.local] = ALL_FIELDS;
+        set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, destination.local, ALL_FIELDS);
     }
 
     changed
@@ -2451,6 +2711,9 @@ pub(super) fn propagate_arg_to_return<'tcx>(
     destination_ty: Ty<'tcx>,
     state: &mut AbstractState,
     fields: &IndexVec<Local, u64>,
+    dirty_origins: &mut DenseBitSet<Local>,
+    tls_origins: &mut DenseBitSet<Local>,
+    drop_release_cache: &DropReleaseCache<'_, 'tcx>,
     summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
     locally_acquired_guards: &mut DenseBitSet<Local>,
 ) -> (bool, bool) {
@@ -2515,14 +2778,28 @@ pub(super) fn propagate_arg_to_return<'tcx>(
                 || (origin == PointerOrigin::UnknownRaw
                     && ty_can_carry_unknown_raw(tcx, env, destination_ty))
             {
-                set_origin(state, destination.local, origin);
+                set_origin(
+                    &mut state.ptr_origin,
+                    dirty_origins,
+                    tls_origins,
+                    destination.local,
+                    origin,
+                );
                 if origin == PointerOrigin::Tls {
                     dest_got_obligation = true;
                 }
             }
             if !borrowed_guard_deref
                 && flow_operand_has_guard(
-                    tcx, env, instance, body, &args[index].node, fields, summaries, state,
+                    tcx,
+                    env,
+                    instance,
+                    body,
+                    &args[index].node,
+                    fields,
+                    summaries,
+                    state,
+                    drop_release_cache,
                 )
             {
                 state.taint_target_with_guard(destination.local);

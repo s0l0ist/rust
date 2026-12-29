@@ -616,7 +616,11 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
     }
     let make_reason = |target: ty::Instance<'tcx>| {
         let summary = tcx.preempt_mono_summary(target);
-        if summary.is_runtime_internal() || summary.is_boundary() {
+        if summary.is_runtime_internal()
+            || summary.is_boundary()
+            || (summary.body_effect != BodyEffect::RequiresCallerDeferral
+                && !summary.has_any_return_obligation())
+        {
             return None;
         }
         let def_id = target.def_id();

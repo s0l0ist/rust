@@ -1,3 +1,4 @@
+use rustc_attr_ir::InlineAttr;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
@@ -9,6 +10,7 @@ use rustc_middle::middle::preempt::{
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::{Span, sym};
+use std::cell::RefCell;
 
 use super::domains::{
     AbstractState, PointerOrigin, def_id_is_ptr_addr, ty_can_carry_unknown_raw,
@@ -80,15 +82,19 @@ pub(crate) fn analyze_summary<'tcx>(
     analyze_body_with_summaries(tcx, instance, body, summaries).summary
 }
 
-pub(super) struct AnalysisState {
+pub(super) struct AnalysisState<'tcx> {
     pub(super) domains: AbstractState,
     pub(super) initial_origin: IndexVec<Local, PointerOrigin>,
     pub(super) initial_guard: DenseBitSet<Local>,
     pub(super) initial_guard_fields: IndexVec<Local, u64>,
     pub(super) current_guard_fields: IndexVec<Local, u64>,
+    pub(super) dirty_origins: DenseBitSet<Local>,
+    pub(super) tls_origins: DenseBitSet<Local>,
+    pub(super) dirty_fields: DenseBitSet<Local>,
+    pub(super) drop_release_cache: RefCell<FxHashMap<Ty<'tcx>, bool>>,
     pub(super) promoted_guard_defs: Vec<(BasicBlock, Local)>,
     pub(super) flow: Option<super::provenance::FlowFacts>,
-    pub(super) call_metadata: IndexVec<BasicBlock, CallMetadata>,
+    pub(super) call_metadata: IndexVec<BasicBlock, CallMetadata<'tcx>>,
     pub(super) deferred: IndexVec<BasicBlock, bool>,
     pub(super) term_deferred: IndexVec<BasicBlock, bool>,
     pub(super) causes: IndexVec<BasicBlock, Option<DiagnosticCause>>,
@@ -103,6 +109,7 @@ pub(super) struct AnalysisState {
     pub(super) locally_acquired_guards: DenseBitSet<Local>,
     pub(super) unsafe_deref_blocks: DenseBitSet<BasicBlock>,
     pub(super) has_sync_acquire: bool,
+    pub(super) has_backedge: bool,
     pub(super) has_loop_or_opaque_call: bool,
     pub(super) has_thread_id: bool,
     pub(super) has_thread_local_ref: bool,
@@ -115,14 +122,47 @@ pub(super) struct AnalysisState {
     pub(super) escapes_arg_to_global: bool,
 }
 
+pub(super) struct DropReleaseCache<'a, 'tcx> {
+    cache: &'a RefCell<FxHashMap<Ty<'tcx>, bool>>,
+}
+
+impl<'a, 'tcx> DropReleaseCache<'a, 'tcx> {
+    pub(super) fn new(cache: &'a RefCell<FxHashMap<Ty<'tcx>, bool>>) -> Self {
+        Self { cache }
+    }
+
+    pub(super) fn drop_ty_has_unacquired_release(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        env: TypingEnv<'tcx>,
+        ty: Ty<'tcx>,
+        instance: Instance<'tcx>,
+        summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+    ) -> bool {
+        if ty.is_trivially_preempt_guard_free() {
+            return false;
+        }
+        if let Some(&result) = self.cache.borrow().get(&ty) {
+            return result;
+        }
+        let result = super::solver::drop_ty_has_unacquired_release(tcx, env, ty, instance, summaries);
+        self.cache.borrow_mut().insert(ty, result);
+        result
+    }
+}
+
 #[derive(Clone, Copy, Default)]
-pub(super) struct CallMetadata {
+pub(super) struct CallMetadata<'tcx> {
+    pub(super) resolved_callee: Option<Instance<'tcx>>,
+    pub(super) atomic_flags: Option<super::intrinsics::AtomicOrderingFlags>,
+    pub(super) is_intrinsic: bool,
+    pub(super) noinline: bool,
     pub(super) is_mem_forget: bool,
     pub(super) is_ptr_addr: bool,
 }
 
-impl AnalysisState {
-    fn new<'tcx>(
+impl<'tcx> AnalysisState<'tcx> {
+    fn new(
         tcx: TyCtxt<'tcx>,
         env: TypingEnv<'tcx>,
         instance: Instance<'tcx>,
@@ -139,28 +179,82 @@ impl AnalysisState {
                 initial_guard_fields[local] = u64::MAX;
             }
         }
+        let local_count = body.local_decls.len();
+        let mut dirty_origins = DenseBitSet::new_empty(local_count);
+        let mut tls_origins = DenseBitSet::new_empty(local_count);
+        for local in domains.ptr_origin.indices() {
+            if domains.ptr_origin[local] != PointerOrigin::SafePrivate {
+                dirty_origins.insert(local);
+            }
+            if domains.ptr_origin[local] == PointerOrigin::Tls {
+                tls_origins.insert(local);
+            }
+        }
+        let has_backedge = super::obligations::cfg_has_backedge(body);
         let mut call_metadata = IndexVec::from_elem_n(CallMetadata::default(), blocks);
         for (bb, block) in body.basic_blocks.iter_enumerated() {
-            let TerminatorKind::Call { func, .. } = &block.terminator.kind else {
+            if block.is_cleanup {
                 continue;
-            };
-            let ty::FnDef(def_id, _) = func.ty(&body.local_decls, tcx).kind() else {
-                continue;
-            };
-            let crate_name = tcx.crate_name(def_id.krate);
-            if crate_name == sym::core || crate_name == sym::std {
-                call_metadata[bb] = CallMetadata {
-                    is_mem_forget: tcx.is_diagnostic_item(sym::mem_forget, def_id),
-                    is_ptr_addr: def_id_is_ptr_addr(tcx, def_id),
-                };
             }
+            let TerminatorKind::Call { func, args, .. } = &block.terminator.kind else {
+                continue;
+            };
+            let func_ty = func.ty(&body.local_decls, tcx);
+            let def_id = match func_ty.kind() {
+                ty::FnDef(def_id, _) => Some(def_id),
+                _ => None,
+            };
+            let resolved_callee = args_instance(tcx, body, func);
+            let noinline = def_id.is_some_and(|did| {
+                matches!(
+                    tcx.def_kind(did),
+                    rustc_hir::def::DefKind::Fn
+                        | rustc_hir::def::DefKind::AssocFn
+                        | rustc_hir::def::DefKind::Closure
+                        | rustc_hir::def::DefKind::SyntheticCoroutineBody
+                ) && matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never)
+            });
+            let is_intrinsic = def_id.is_some_and(|did| tcx.intrinsic(did).is_some())
+                || resolved_callee.is_some_and(|callee| {
+                    matches!(
+                        callee.def,
+                        ty::InstanceKind::Intrinsic(..) | ty::InstanceKind::LlvmIntrinsic(..)
+                    )
+                });
+            let atomic_flags = def_id
+                .and_then(|did| super::intrinsics::call_atomic_ordering_flags(tcx, body, did, args));
+            let (is_mem_forget, is_ptr_addr) = if let Some(did) = def_id {
+                let crate_name = tcx.crate_name(did.krate);
+                if crate_name == sym::core || crate_name == sym::std {
+                    (
+                        tcx.is_diagnostic_item(sym::mem_forget, did),
+                        def_id_is_ptr_addr(tcx, did),
+                    )
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+            call_metadata[bb] = CallMetadata {
+                resolved_callee,
+                atomic_flags,
+                is_intrinsic,
+                noinline,
+                is_mem_forget,
+                is_ptr_addr,
+            };
         }
         Self {
             domains,
             initial_origin,
             initial_guard,
             initial_guard_fields,
-            current_guard_fields: IndexVec::from_elem_n(0, body.local_decls.len()),
+            current_guard_fields: IndexVec::from_elem_n(0, local_count),
+            dirty_origins,
+            tls_origins,
+            dirty_fields: DenseBitSet::new_empty(local_count),
+            drop_release_cache: RefCell::new(FxHashMap::default()),
             promoted_guard_defs: Vec::new(),
             flow: None,
             call_metadata,
@@ -175,12 +269,13 @@ impl AnalysisState {
             unacquired_candidate_releases: DenseBitSet::new_empty(blocks),
             call_sync_release_blocks: DenseBitSet::new_empty(blocks),
             drop_sync_release_blocks: DenseBitSet::new_empty(blocks),
-            locally_acquired_guards: DenseBitSet::new_empty(body.local_decls.len()),
+            locally_acquired_guards: DenseBitSet::new_empty(local_count),
             unsafe_deref_blocks: DenseBitSet::new_empty(blocks),
             has_sync_acquire: summaries.get(&instance).is_some_and(|summary| {
                 summary.flags.contains(SummaryFlags::HAS_UNRELEASED_ACQUIRE)
             }),
-            has_loop_or_opaque_call: super::obligations::cfg_has_backedge(body),
+            has_backedge,
+            has_loop_or_opaque_call: has_backedge,
             has_thread_id: preempt_root_kind(tcx, instance.def_id())
                 == Some(rustc_middle::middle::preempt::PreemptRootKind::ThreadId),
             has_thread_local_ref: false,
@@ -192,6 +287,18 @@ impl AnalysisState {
             body_cause: DeferralCauseKind::Unknown,
             escapes_arg_to_global: false,
         }
+    }
+
+    pub(super) fn drop_ty_has_unacquired_release(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        env: TypingEnv<'tcx>,
+        ty: Ty<'tcx>,
+        instance: Instance<'tcx>,
+        summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+    ) -> bool {
+        DropReleaseCache::new(&self.drop_release_cache)
+            .drop_ty_has_unacquired_release(tcx, env, ty, instance, summaries)
     }
 }
 
@@ -330,9 +437,7 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         );
     let sync_returns_guard = has_unreleased_sync_acquire
         && (!analysis.domains.local_is_guard_free(tcx, env, body, RETURN_PLACE)
-            || super::solver::drop_ty_has_unacquired_release(
-                tcx, env, output_ty, instance, summaries,
-            ));
+            || analysis.drop_ty_has_unacquired_release(tcx, env, output_ty, instance, summaries));
     let thread_id_returns_guard = analysis.has_thread_id
         && (!analysis.domains.local_is_guard_free(tcx, env, body, RETURN_PLACE)
             || (!analysis.domains.local_is_preempt_value(tcx, env, body, RETURN_PLACE)

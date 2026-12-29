@@ -1969,11 +1969,13 @@ impl<'tcx> EncodeContext<'tcx> {
 
         if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
             for &local_def_id in tcx.mir_keys(()) {
+                let (_, encode_opt) = should_encode_mir(tcx, reachable_set, local_def_id);
                 let is_exported = reachable_set.as_ref().map_or_else(
                     || tcx.effective_visibilities(()).is_reachable(local_def_id),
                     |set| set.contains(&local_def_id),
                 );
                 if is_exported
+                    && !encode_opt
                     && matches!(tcx.def_kind(local_def_id), DefKind::AssocFn | DefKind::Fn)
                     && !tcx.generics_of(local_def_id.to_def_id()).requires_monomorphization(tcx)
                     && tcx.is_mir_available(local_def_id.to_def_id())

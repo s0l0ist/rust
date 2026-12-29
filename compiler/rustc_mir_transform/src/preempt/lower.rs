@@ -1,7 +1,7 @@
 use rustc_abi::Size;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
-use rustc_middle::middle::preempt::{BodyEffect, DeferralCauseKind, DiagnosticCause};
+use rustc_middle::middle::preempt::{BodyEffect, DeferralCauseKind, DiagnosticCause, SummaryFlags};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{ConstValue, *};
 use rustc_middle::ty::{Instance, Ty, TyCtxt};
@@ -64,8 +64,16 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
             == rustc_session::config::PreemptDiagnostics::None
         && tcx.sess.opts.unstable_opts.preempt_summary_report.is_none()
     {
+        if !mode.emits_sync_polls()
+            || !summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
+        {
+            return None;
+        }
         let raw_body = tcx.instance_mir(instance.def);
-        if !mode.emits_sync_polls() || !cfg_has_backedge(raw_body) {
+        if !cfg_has_backedge(raw_body)
+            || (mode == rustc_session::config::PreemptMode::Hybrid
+                && !has_direct_non_async_safe_op(tcx, raw_body))
+        {
             return None;
         }
     }
