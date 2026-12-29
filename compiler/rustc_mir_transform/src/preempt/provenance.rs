@@ -1479,6 +1479,13 @@ pub(super) fn transfer_assignment<'tcx>(
                             ty::Adt(adt, _)
                                 if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin)
                                     && ty_is_mut_outparam_carrier(tcx, place_ty)
+                        ) || (targets.is_empty()
+                            && matches!(
+                                place_ty.kind(),
+                                ty::Closure(..) | ty::Coroutine(..)
+                            )
+                            && place.local.index() >= 1
+                            && place.local.index() <= body.arg_count
                         ))
                     {
                         changed |= state.mut_ref_targets[dst.local]
@@ -3058,20 +3065,21 @@ pub(super) fn transfer_call<'tcx>(
             analysis.escapes_arg_to_global = true;
         }
         if summary.flags.contains(SummaryFlags::STORES_ARG_TO_UPVAR)
-            && matches!(
+            && ((matches!(
                 tcx.def_kind(body.source.def_id()),
                 rustc_hir::def::DefKind::Closure | rustc_hir::def::DefKind::SyntheticCoroutineBody
-            )
-            && args.iter().any(|arg| {
+            ) && args.iter().any(|arg| {
                 arg.node
                     .place()
                     .is_some_and(|place| (state.arg_dep_masks[place.local] & 1) != 0)
-            })
-            && args.iter().any(|arg| {
+            }) && args.iter().any(|arg| {
                 arg.node
                     .place()
                     .is_some_and(|place| (state.arg_dep_masks[place.local] & !1u64) != 0)
-            })
+            })) || args.iter().any(|arg| {
+                matches!(arg.node.ty(&body.local_decls, tcx).peel_refs().kind(), ty::Closure(..))
+                    && arg.node.place().is_some_and(|place| state.arg_dep_masks[place.local] != 0)
+            }))
         {
             analysis.stores_arg_to_upvar = true;
         }
@@ -3197,6 +3205,17 @@ pub(super) fn transfer_call<'tcx>(
                     tainted.push(target);
                     tainted.extend(state.closure_upvars[target].iter().copied());
                 });
+                if matches!(body.local_decls[place.local].ty.kind(), ty::Closure(..) | ty::Coroutine(..)) {
+                    let dep_mask = state.arg_dep_masks[place.local];
+                    for arg_idx in 0..body.arg_count.min(64) {
+                        if dep_mask & (1u64 << arg_idx) != 0 {
+                            let arg_local = Local::from_usize(arg_idx + 1);
+                            if ty_is_mut_outparam_carrier(tcx, body.local_decls[arg_local].ty) {
+                                analysis.unknown_raw_args_mask |= 1u64 << arg_idx;
+                            }
+                        }
+                    }
+                }
                 for target in tainted {
                     set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::UnknownRaw);
                     if target.index() >= 1
@@ -3222,6 +3241,17 @@ pub(super) fn transfer_call<'tcx>(
                     tainted.push(target);
                     tainted.extend(state.closure_upvars[target].iter().copied());
                 });
+                if matches!(body.local_decls[place.local].ty.kind(), ty::Closure(..) | ty::Coroutine(..)) {
+                    let dep_mask = state.arg_dep_masks[place.local];
+                    for arg_idx in 0..body.arg_count.min(64) {
+                        if dep_mask & (1u64 << arg_idx) != 0 {
+                            let arg_local = Local::from_usize(arg_idx + 1);
+                            if ty_is_mut_outparam_carrier(tcx, body.local_decls[arg_local].ty) {
+                                analysis.guard_args_mask |= 1u64 << arg_idx;
+                            }
+                        }
+                    }
+                }
                 for target in tainted {
                     state.taint_target_with_guard(target);
                     set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);
@@ -3246,6 +3276,17 @@ pub(super) fn transfer_call<'tcx>(
                     tainted.push(target);
                     tainted.extend(state.closure_upvars[target].iter().copied());
                 });
+                if matches!(body.local_decls[place.local].ty.kind(), ty::Closure(..) | ty::Coroutine(..)) {
+                    let dep_mask = state.arg_dep_masks[place.local];
+                    for arg_idx in 0..body.arg_count.min(64) {
+                        if dep_mask & (1u64 << arg_idx) != 0 {
+                            let arg_local = Local::from_usize(arg_idx + 1);
+                            if ty_is_mut_outparam_carrier(tcx, body.local_decls[arg_local].ty) {
+                                analysis.tls_args_mask |= 1u64 << arg_idx;
+                            }
+                        }
+                    }
+                }
                 for target in tainted {
                     set_origin(&mut state.ptr_origin, &mut analysis.dirty_origins, &mut analysis.tls_origins, target, PointerOrigin::Tls);
                     set_guard_fields(&mut analysis.current_guard_fields, &mut analysis.dirty_fields, target, ALL_FIELDS);

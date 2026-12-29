@@ -128,12 +128,28 @@ fn compose_callback_node<'tcx>(
         }
     } else {
         let edges = trampoline_call_edges(tcx, instance);
+        let mut any_edge_returns_guard = false;
+        let mut any_edge_returns_tls = false;
+        let mut stores_upvar_arg_mask = 0u64;
         for edge in edges {
             if let Some(callee_summary) = summaries.get(&edge.callee).copied() {
                 if callee_summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
                     || callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
                 {
                     next.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+                }
+                if callee_summary.flags.contains(SummaryFlags::RETURNS_GUARD) {
+                    any_edge_returns_guard = true;
+                }
+                if callee_summary.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN) {
+                    any_edge_returns_tls = true;
+                }
+                if callee_summary.flags.contains(SummaryFlags::STORES_ARG_TO_UPVAR) {
+                    let mask = match &edge.arg_param_masks {
+                        Some(masks) => masks.first().copied().unwrap_or(0) | edge.fallback_arg_mask,
+                        None => edge.fallback_arg_mask,
+                    };
+                    stores_upvar_arg_mask |= mask;
                 }
                 let flow = match &edge.arg_param_masks {
                     Some(masks) => CallbackFlow::mapped(
@@ -146,6 +162,14 @@ fn compose_callback_node<'tcx>(
                     None => CallbackFlow::uniform(edge.fallback_arg_mask, edge.reaches_return),
                 };
                 next = compose_callback_into_boundary(base, next, kind, callee_summary, flow);
+            }
+        }
+        if stores_upvar_arg_mask != 0 {
+            if any_edge_returns_guard {
+                next.guard_args_mask |= stores_upvar_arg_mask;
+            }
+            if any_edge_returns_tls {
+                next.tls_args_mask |= stores_upvar_arg_mask;
             }
         }
     }

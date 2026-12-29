@@ -13,7 +13,7 @@ use crate::ty::{self, Ty, TyCtxt};
 /// Incremented whenever `PreemptSummary` layout or preemption incremental
 /// semantics change so local builds without a git commit hash cleanly
 /// invalidate stale `dep-graph.bin` caches when `-Zpreempt-mode` is enabled.
-pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 18;
+pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 19;
 
 pub fn instance_stable_key<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Fingerprint {
     tcx.with_stable_hashing_context(|mut hcx| {
@@ -523,16 +523,6 @@ pub fn compute_preempt_def_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
         return 0;
     }
     let mut bits = 0usize;
-    if matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn)
-        && find_attr!(
-            tcx,
-            def_id,
-            PreemptUninstrumented { trampoline: true, .. } => true
-        )
-        .unwrap_or(false)
-    {
-        bits |= ATTR_TRAMPOLINE;
-    }
     if can_have_preempt_attr(tcx, def_id)
         && let Some(kind) = find_attr!(tcx, def_id, RustcPreemptRoot(kind, _) => Some(*kind)).flatten()
     {
@@ -604,6 +594,9 @@ pub fn compute_preempt_def_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
                 && (find_attr!(tcx, current, RustcPreemptBoundary(..)) || is_trampoline)
             {
                 bits |= ATTR_BOUNDARY;
+                if is_trampoline {
+                    bits |= ATTR_TRAMPOLINE;
+                }
                 break;
             }
             if !matches!(

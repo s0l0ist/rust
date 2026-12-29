@@ -1,6 +1,6 @@
 # Deferred Hard Preemption Architecture
 
-This document records the deferred hard preemption architecture at summary schema v18 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
+This document records the deferred hard preemption architecture at summary schema v19 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
 
 The formal 25-invariant soundness and liveness catalog (including the exhaustive 140-variant compiler enum coverage tables across 14 enums, the 22-row safety and liveness duality table, and documented soundness boundaries) lives alongside this file in [INVARIANTS.md](INVARIANTS.md), and the tracked executable combinatorial matrix lives in `tests/run-make/preempt-invariant-matrix/`.
 
@@ -18,9 +18,9 @@ The analysis fails closed when metadata or effects are uncertain. It classifies 
 
 `Ty::is_preempt_send` in `compiler/rustc_middle/src/ty/util.rs` performs the canonical preemption-specific `Send` check. It handles trivial types directly, rejects raw pointers, and uses the cached trait query for other types after erasing and anonymizing regions. `Ty::preempt_ty_props` also erases and anonymizes regions before using the cached property query. These queries centralize type facts consumed by MIR analysis.
 
-## 3. Summary Schema v18
+## 3. Summary Schema v19
 
-`PREEMPT_SUMMARY_SCHEMA_VERSION` is `18`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, MIR-driven trampoline callback resolution, coroutine-isolated `SyncTarget` and promoted-guard `Drop` pairing, projected out-parameter and `CoroutineClosure` tracking, compound constant allocation scanning, exhaustive `InstanceKind` / `ShimKind` indirect wrapping, `TailCall` obligation transfer, `unnamed_addr` linker ICF isolation, compositional relational `arg_to_arg_matrix` flow, unwind-free `ManuallyDrop` guard ownership transfer, exhaustive `TyKind` structural walks, LLVM `MemIntrinsic` / `IndirectBr` rejection, and preemption analysis semantics that affect incremental state.
+`PREEMPT_SUMMARY_SCHEMA_VERSION` is `19`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, MIR-driven trampoline callback resolution (including nested trampoline closure attribute inheritance and upvar escape propagation), coroutine-isolated `SyncTarget` and promoted-guard `Drop` pairing, projected out-parameter and `CoroutineClosure` tracking, compound constant allocation scanning, exhaustive `InstanceKind` / `ShimKind` indirect wrapping, `TailCall` obligation transfer, `unnamed_addr` linker ICF isolation, compositional relational `arg_to_arg_matrix` flow, unwind-free `ManuallyDrop` guard ownership transfer, exhaustive `TyKind` structural walks, LLVM `MemIntrinsic` / `IndirectBr` rejection, and preemption analysis semantics that affect incremental state.
 
 `PreemptSummary` is an orthogonal product lattice. Its fields represent independent dimensions, and `PreemptSummary::join` combines them component by component.
 

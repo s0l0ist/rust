@@ -110,7 +110,6 @@ struct ScopedExit<S, E: FnOnce(S)> {
 }
 
 impl<S, E: FnOnce(S)> ScopedExit<S, E> {
-    #[inline(never)]
     fn finish(&mut self) {
         if let Some((state, exit)) = self.state.take() {
             exit(state);
@@ -129,6 +128,12 @@ fn invoke_preemptible<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[inline(never)]
+fn defer_scope<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = std::sync::preempt::DeferGuard::new();
+    f()
+}
+
 #[preempt_uninstrumented(trampoline)]
 #[inline(never)]
 fn run_scoped_trampoline<S, R>(
@@ -138,6 +143,20 @@ fn run_scoped_trampoline<S, R>(
 ) -> R {
     let state = enter();
     let mut guard = ScopedExit { state: Some((state, exit)) };
+    let output = invoke_preemptible(f);
+    guard.finish();
+    output
+}
+
+#[preempt_uninstrumented(trampoline)]
+#[inline(never)]
+fn run_scoped_deferred_trampoline<S, R>(
+    enter: impl FnOnce() -> S,
+    exit: impl FnOnce(S),
+    f: impl FnOnce() -> R,
+) -> R {
+    let state = defer_scope(enter);
+    let mut guard = ScopedExit { state: Some((state, |state| defer_scope(|| exit(state)))) };
     let output = invoke_preemptible(f);
     guard.finish();
     output
@@ -203,6 +222,106 @@ fn test_run_scoped_still_propagates_enter_upvar_escape() -> (usize, usize) {
     (while_leaked_live, 0)
 }
 
+#[inline(never)]
+fn test_run_scoped_deferred_does_not_taint_output_from_enter() -> (u64, usize) {
+    let mut local_val = 9_u64;
+    let new_ptr: *mut u64 = &raw mut local_val;
+    let result = run_scoped_deferred_trampoline(
+        || Some(TLS_SLOT.with(|c| c.replace(new_ptr))),
+        |prev| {
+            if let Some(prev) = prev {
+                TLS_SLOT.with(|c| c.set(prev));
+            }
+        },
+        || 456_u64,
+    );
+    let depth_while_result_live = depth();
+    let _ = std::hint::black_box(result);
+    (result, depth_while_result_live)
+}
+
+#[inline(never)]
+fn test_run_scoped_deferred_still_propagates_upvar_escapes() -> (usize, usize, usize) {
+    let mut leaked_enter: *mut u64 = ptr::null_mut();
+    let _ = run_scoped_deferred_trampoline(
+        || {
+            leaked_enter = TLS_DATA.with(|c| c.as_ptr());
+            0_u64
+        },
+        |_| {},
+        || 1_u64,
+    );
+    let depth_after_enter_escape = depth();
+    let _ = std::hint::black_box(leaked_enter);
+
+    let mut leaked_exit: *mut u64 = ptr::null_mut();
+    let _ = run_scoped_deferred_trampoline(
+        || TLS_DATA.with(|c| c.as_ptr()),
+        |saved| {
+            leaked_exit = saved;
+        },
+        || 2_u64,
+    );
+    let depth_after_exit_escape = depth();
+    let _ = std::hint::black_box(leaked_exit);
+
+    let mut leaked_exit_direct: *mut u64 = ptr::null_mut();
+    let _ = run_scoped_deferred_trampoline(
+        || 0_u64,
+        |_| {
+            leaked_exit_direct = TLS_DATA.with(|c| c.as_ptr());
+        },
+        || 3_u64,
+    );
+    let depth_after_exit_direct = depth();
+    let _ = std::hint::black_box(leaked_exit_direct);
+    (depth_after_enter_escape, depth_after_exit_escape, depth_after_exit_direct)
+}
+
+struct YieldOnce(bool);
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            Poll::Pending
+        }
+    }
+}
+
+struct OwnedHandle(u64);
+
+#[inline(never)]
+fn test_run_scoped_deferred_in_async_coroutine_stays_preemptible() -> (u64, usize, usize) {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = Box::pin(async move {
+        let handle = {
+            let mut local_val = 11_u64;
+            let new_ptr: *mut u64 = &raw mut local_val;
+            run_scoped_deferred_trampoline(
+                || Some(TLS_SLOT.with(|c| c.replace(new_ptr))),
+                |prev| {
+                    if let Some(prev) = prev {
+                        TLS_SLOT.with(|c| c.set(prev));
+                    }
+                },
+                || OwnedHandle(789),
+            )
+        };
+        YieldOnce(false).await;
+        (handle.0, depth())
+    });
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    let depth_between_polls = depth();
+    let Poll::Ready((val, depth_after_yield)) = fut.as_mut().poll(&mut cx) else {
+        panic!("expected second poll to complete");
+    };
+    (val, depth_between_polls, depth_after_yield)
+}
+
 fn main() {
     let (while_pending, after_drop) = test_poll_future_holds_guard_across_pending();
     assert!(while_pending >= 1, "poll_future trampoline must propagate Pin<&mut F> guard obligation");
@@ -224,6 +343,43 @@ fn main() {
     assert!(
         while_leaked_live >= 1,
         "enter escaping a TLS pointer into a caller upvar must still defer the caller"
+    );
+    assert_eq!(check_poll_boundary_depth(), (0, false));
+
+    let (res, depth_with_res) = test_run_scoped_deferred_does_not_taint_output_from_enter();
+    assert_eq!(res, 456);
+    assert_eq!(
+        depth_with_res, 0,
+        "run_scoped_deferred enter returning Option<*mut u64> consumed by nested exit closure must not taint output"
+    );
+    assert_eq!(check_poll_boundary_depth(), (0, false));
+
+    let (enter_escape_depth, exit_escape_depth, exit_direct_depth) =
+        test_run_scoped_deferred_still_propagates_upvar_escapes();
+    assert!(
+        enter_escape_depth >= 1,
+        "run_scoped_deferred enter escaping a TLS pointer into a caller upvar must still defer the caller"
+    );
+    assert!(
+        exit_escape_depth >= 1,
+        "run_scoped_deferred nested exit closure escaping a TLS pointer into a caller upvar must still defer the caller"
+    );
+    assert!(
+        exit_direct_depth >= 1,
+        "run_scoped_deferred nested exit closure directly acquiring TLS into a caller upvar must still defer the caller"
+    );
+    assert_eq!(check_poll_boundary_depth(), (0, false));
+
+    let (async_val, depth_between_polls, depth_after_yield) =
+        test_run_scoped_deferred_in_async_coroutine_stays_preemptible();
+    assert_eq!(async_val, 789);
+    assert_eq!(
+        depth_between_polls, 0,
+        "storing run_scoped_deferred output across .await must not taint the coroutine"
+    );
+    assert_eq!(
+        depth_after_yield, 0,
+        "async coroutine resuming with run_scoped_deferred output must stay at depth 0"
     );
     assert_eq!(check_poll_boundary_depth(), (0, false));
 }
