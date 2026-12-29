@@ -9,6 +9,83 @@ pub(crate) enum CallbackBoundaryKind {
     TlsRoot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallbackFlow {
+    pub(crate) guard_arg_mask: u64,
+    pub(crate) tls_arg_mask: u64,
+    pub(crate) unknown_raw_arg_mask: u64,
+    pub(crate) reaches_return: bool,
+    pub(crate) guard_arg_reaches_return: bool,
+    pub(crate) tls_arg_reaches_return: bool,
+    pub(crate) unknown_raw_arg_reaches_return: bool,
+}
+
+impl CallbackFlow {
+    #[inline]
+    pub(crate) const fn uniform(arg_mask: u64, reaches_return: bool) -> Self {
+        Self {
+            guard_arg_mask: arg_mask,
+            tls_arg_mask: arg_mask,
+            unknown_raw_arg_mask: arg_mask,
+            reaches_return,
+            guard_arg_reaches_return: false,
+            tls_arg_reaches_return: false,
+            unknown_raw_arg_reaches_return: false,
+        }
+    }
+
+    pub(crate) fn mapped(
+        callee_summary: PreemptSummary,
+        arg_param_masks: &[u64],
+        arg_reaches_return_mask: u64,
+        fallback_arg_mask: u64,
+        reaches_return: bool,
+    ) -> Self {
+        Self {
+            guard_arg_mask: map_arg_mask(
+                callee_summary.guard_args_mask,
+                arg_param_masks,
+                fallback_arg_mask,
+            ),
+            tls_arg_mask: map_arg_mask(
+                callee_summary.tls_args_mask,
+                arg_param_masks,
+                fallback_arg_mask,
+            ),
+            unknown_raw_arg_mask: map_arg_mask(
+                callee_summary.unknown_raw_args_mask,
+                arg_param_masks,
+                fallback_arg_mask,
+            ),
+            reaches_return,
+            guard_arg_reaches_return: (callee_summary.guard_args_mask & arg_reaches_return_mask)
+                != 0,
+            tls_arg_reaches_return: (callee_summary.tls_args_mask & arg_reaches_return_mask) != 0,
+            unknown_raw_arg_reaches_return: (callee_summary.unknown_raw_args_mask
+                & arg_reaches_return_mask)
+                != 0,
+        }
+    }
+}
+
+pub(crate) fn map_arg_mask(callee_mask: u64, arg_param_masks: &[u64], fallback: u64) -> u64 {
+    if callee_mask == 0 {
+        return 0;
+    }
+    let mut mapped = 0u64;
+    let mut remaining = callee_mask;
+    while remaining != 0 {
+        let bit = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        if let Some(&param_mask) = arg_param_masks.get(bit) {
+            mapped |= param_mask;
+        } else {
+            mapped |= fallback;
+        }
+    }
+    mapped
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct DirectCallEffect {
     pub(crate) defer_terminator: bool,
@@ -91,7 +168,7 @@ pub(crate) fn compose_callback_into_boundary(
     current: PreemptSummary,
     kind: CallbackBoundaryKind,
     callee_summary: PreemptSummary,
-    callback_arg_mask: u64,
+    flow: CallbackFlow,
 ) -> PreemptSummary {
     let mut next = current;
 
@@ -104,14 +181,19 @@ pub(crate) fn compose_callback_into_boundary(
 
     for flag in [
         SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL,
-        SummaryFlags::RETURNS_UNKNOWN_RAW,
         SummaryFlags::STORES_ARG_TO_UPVAR,
     ] {
         if callee_summary.flags.contains(flag) {
             next.flags.insert(flag);
         }
     }
-    if callee_summary.flags.contains(SummaryFlags::RETURNS_TLS_VALUE)
+    if flow.reaches_return
+        && callee_summary.flags.contains(SummaryFlags::RETURNS_UNKNOWN_RAW)
+    {
+        next.flags.insert(SummaryFlags::RETURNS_UNKNOWN_RAW);
+    }
+    if flow.reaches_return
+        && callee_summary.flags.contains(SummaryFlags::RETURNS_TLS_VALUE)
         && !next.has_any_return_obligation()
     {
         next.flags.insert(SummaryFlags::RETURNS_TLS_VALUE);
@@ -122,22 +204,39 @@ pub(crate) fn compose_callback_into_boundary(
             for flag in [
                 SummaryFlags::SELF_EMITS_POISON,
                 SummaryFlags::CALLER_MUST_POISON,
-                SummaryFlags::RETURNS_GUARD,
-                SummaryFlags::RETURNS_TLS_ORIGIN,
-                SummaryFlags::RETURNS_THREAD_ID,
             ] {
                 if callee_summary.flags.contains(flag) {
                     next.flags.insert(flag);
                 }
             }
+            if flow.reaches_return {
+                for flag in [
+                    SummaryFlags::RETURNS_GUARD,
+                    SummaryFlags::RETURNS_TLS_ORIGIN,
+                    SummaryFlags::RETURNS_THREAD_ID,
+                ] {
+                    if callee_summary.flags.contains(flag) {
+                        next.flags.insert(flag);
+                    }
+                }
+            }
+            if flow.guard_arg_reaches_return {
+                next.flags.insert(SummaryFlags::RETURNS_GUARD);
+            }
+            if flow.tls_arg_reaches_return {
+                next.flags.insert(SummaryFlags::RETURNS_TLS_ORIGIN);
+            }
+            if flow.unknown_raw_arg_reaches_return {
+                next.flags.insert(SummaryFlags::RETURNS_UNKNOWN_RAW);
+            }
             if callee_summary.guard_args_mask != 0 {
-                next.guard_args_mask |= callback_arg_mask;
+                next.guard_args_mask |= flow.guard_arg_mask;
             }
             if callee_summary.tls_args_mask != 0 {
-                next.tls_args_mask |= callback_arg_mask;
+                next.tls_args_mask |= flow.tls_arg_mask;
             }
             if callee_summary.unknown_raw_args_mask != 0 {
-                next.unknown_raw_args_mask |= callback_arg_mask;
+                next.unknown_raw_args_mask |= flow.unknown_raw_arg_mask;
             }
         }
         CallbackBoundaryKind::TlsRoot => {
@@ -165,7 +264,7 @@ pub(crate) fn compose_callback_into_boundary(
                 }
             }
 
-            let callback_mask = if callback_arg_mask != 0 { callback_arg_mask } else { 2 };
+            let callback_mask = if flow.guard_arg_mask != 0 { flow.guard_arg_mask } else { 2 };
             if callee_summary.flags.contains(SummaryFlags::STORES_ARG_TO_UPVAR)
                 || callee_summary.tls_args_mask != 0
             {
@@ -367,14 +466,14 @@ mod tests {
                 base,
                 CallbackBoundaryKind::Trampoline,
                 plain,
-                1,
+                CallbackFlow::uniform(1, true),
             );
             let poison_boundary = compose_callback_into_boundary(
                 base,
                 base,
                 CallbackBoundaryKind::Trampoline,
                 self_poison,
-                1,
+                CallbackFlow::uniform(1, true),
             );
             assert_eq!(
                 poison_boundary,
@@ -408,14 +507,14 @@ mod tests {
             base,
             CallbackBoundaryKind::Trampoline,
             guard_args,
-            0b0100,
+            CallbackFlow::uniform(0b0100, true),
         );
         let poison_boundary = compose_callback_into_boundary(
             base,
             base,
             CallbackBoundaryKind::Trampoline,
             poison_guard_args,
-            0b0100,
+            CallbackFlow::uniform(0b0100, true),
         );
         assert_eq!(
             poison_boundary,
@@ -446,7 +545,7 @@ mod tests {
             base,
             CallbackBoundaryKind::Trampoline,
             mixed,
-            0b0010,
+            CallbackFlow::uniform(0b0010, true),
         );
         assert!(callback.flags.contains(SummaryFlags::RETURNS_GUARD));
         assert_eq!(callback.tls_args_mask, 0b0010);
@@ -530,5 +629,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn trampoline_scoped_callback_suppresses_non_returning_flags_but_keeps_side_effects() {
+        let base = PreemptSummary::boundary();
+        let enter_summary = PreemptSummary {
+            flags: SummaryFlags::RETURNS_TLS_ORIGIN
+                .union(SummaryFlags::RETURNS_GUARD)
+                .union(SummaryFlags::RETURNS_UNKNOWN_RAW)
+                .union(SummaryFlags::RETURNS_TLS_VALUE)
+                .union(SummaryFlags::SELF_EMITS_POISON),
+            tls_args_mask: 0b0001,
+            ..PreemptSummary::default()
+        };
+        let composed = compose_callback_into_boundary(
+            base,
+            base,
+            CallbackBoundaryKind::Trampoline,
+            enter_summary,
+            CallbackFlow::mapped(enter_summary, &[0b0001], 0, 0, false),
+        );
+        assert!(!composed.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN));
+        assert!(!composed.flags.contains(SummaryFlags::RETURNS_GUARD));
+        assert!(!composed.flags.contains(SummaryFlags::RETURNS_UNKNOWN_RAW));
+        assert!(!composed.flags.contains(SummaryFlags::RETURNS_TLS_VALUE));
+        assert!(composed.flags.contains(SummaryFlags::SELF_EMITS_POISON));
+        assert_eq!(composed.tls_args_mask, 0b0001);
+    }
+
+    #[test]
+    fn trampoline_mapped_arg_masks_project_exact_parameter_bits() {
+        let base = PreemptSummary::boundary();
+        let poll_summary = PreemptSummary {
+            guard_args_mask: 0b0001,
+            tls_args_mask: 0b0010,
+            ..PreemptSummary::default()
+        };
+        let flow = CallbackFlow::mapped(poll_summary, &[0b0001, 0], 0b0010, 0, true);
+        let composed = compose_callback_into_boundary(
+            base,
+            base,
+            CallbackBoundaryKind::Trampoline,
+            poll_summary,
+            flow,
+        );
+        assert_eq!(composed.guard_args_mask, 0b0001);
+        assert_eq!(composed.tls_args_mask, 0);
+        assert!(composed.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN));
     }
 }

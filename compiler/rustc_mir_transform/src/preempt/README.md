@@ -1,6 +1,8 @@
 # Deferred Hard Preemption Architecture
 
-This document records the deferred hard preemption architecture at summary schema v14 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
+This document records the deferred hard preemption architecture at summary schema v15 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
+
+The formal 25-invariant soundness and liveness catalog (including the exhaustive 59-variant MIR coverage table and documented soundness boundaries) lives alongside this file in [INVARIANTS.md](INVARIANTS.md), and the tracked executable combinatorial matrix lives in `tests/run-make/preempt-invariant-matrix/`.
 
 ## 1. Design Overview
 
@@ -16,9 +18,9 @@ The analysis fails closed when metadata or effects are uncertain. It classifies 
 
 `Ty::is_preempt_send` in `compiler/rustc_middle/src/ty/util.rs` performs the canonical preemption-specific `Send` check. It handles trivial types directly, rejects raw pointers, and uses the cached trait query for other types after erasing and anonymizing regions. `Ty::preempt_ty_props` also erases and anonymizes regions before using the cached property query. These queries centralize type facts consumed by MIR analysis.
 
-## 3. Summary Schema v14
+## 3. Summary Schema v15
 
-`PREEMPT_SUMMARY_SCHEMA_VERSION` is `14`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, and preemption analysis semantics that affect incremental state.
+`PREEMPT_SUMMARY_SCHEMA_VERSION` is `15`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, MIR-driven trampoline callback resolution, and preemption analysis semantics that affect incremental state.
 
 `PreemptSummary` is an orthogonal product lattice. Its fields represent independent dimensions, and `PreemptSummary::join` combines them component by component.
 
@@ -66,7 +68,7 @@ Pointer-copy, write, and swap operations (`PtrCopyTransfer` in `intrinsics.rs`) 
 
 `obligations.rs` classifies non-calling `SelfContainedDeferred` leaves (including TLS leaves and non-TLS leaves using pure or atomic intrinsics) as `FnRole::SectionLeaf` when async safepoints are active under optimization and cause/diagnostic emission is off. Those leaves remain `noinline` outside the safe section and omit `compiler_enter` and `compiler_exit` calls.
 
-`solver.rs` composes summaries over the monomorphized direct-call graph. It solves recursive strongly connected components with a 12-iteration fixed-point cap and fails closed to `RequiresCallerDeferral` with `SummaryFlags::CALLER_MUST_POISON` if an SCC fails to converge (`INV-C6`). Indirect calls use the shared `indirect_shim_decision` policy from the summary type.
+`solver.rs` composes summaries over the monomorphized direct-call graph. It solves recursive strongly connected components with a 12-iteration fixed-point cap and fails closed to `RequiresCallerDeferral` with `SummaryFlags::CALLER_MUST_POISON` if an SCC fails to converge (`INV-C6`). For `FnRole::BoundaryTrampoline` helpers, `trampoline_call_edges` resolves generic-parameter-dependent MIR call sites (including concrete `Future::poll` and wrapper helpers alongside closures and `FnDef` callbacks), maps callee argument obligations onto mutable out-parameter carriers of the trampoline, and propagates `RETURNS_*` flags only from call results reaching `RETURN_PLACE` (`compose.rs`). Indirect calls use the shared `indirect_shim_decision` policy from the summary type.
 
 ## 5. Layer 4A — LLVM Safepoint Backend
 
@@ -114,7 +116,7 @@ The verification plan groups checks by scope. Run the relevant tiers for the cha
 | Tier | Coverage | Entry points |
 | --- | --- | --- |
 | 0 | MIR analysis unit tests for domains, summary composition, synchronization, and obligations | `./x test compiler/rustc_mir_transform --test-args preempt::` |
-| 1 | UI and LLVM codegen tests, incremental fingerprint checks, and post-lowering verification | `.preempt-plan/harness/check_verify_ich.sh` plus focused `./x test` suites |
+| 1 | UI, LLVM codegen, tracked 336-check combinatorial invariant matrix (`preempt-invariant-matrix`), cross-crate/LTO/MIR-verify/stdlib-audit `run-make` tests, and incremental fingerprint checks | `./x test tests/ui/preempt tests/codegen-llvm/preempt tests/run-make/preempt-* --stage 1 --keep-stage 1 --keep-stage-std 1 --set rust.preempt-mode=hybrid` and `.preempt-plan/harness/check_verify_ich.sh` |
 | 2 | Adversarial optimization-level and ecosystem stress coverage | `.preempt-plan/torture/run.sh` and `.preempt-plan/torture/run_ecosystem_stress.sh` |
 | 3 | Ecosystem shim coverage and off-mode parity | `.preempt-plan/harness/check_ecosystem_shims.sh` and `.preempt-plan/harness/check_off_mode_parity.sh` |
 

@@ -6,13 +6,18 @@ use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::middle::preempt::{
     BodyEffect, DeferralCauseKind, FnRole, PreemptSummary, PreemptTyProps, SummaryFlags,
-    is_preempt_boundary_attr, is_preempt_runtime_attr, preempt_root_kind,
+    has_preempt_uninstrumented_attr, is_preempt_boundary_attr, is_preempt_runtime_attr,
+    is_preempt_uninstrumented_trampoline, preempt_root_kind,
 };
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_index::{IndexVec, bit_set::DenseBitSet};
+use smallvec::SmallVec;
 use std::ops::Deref;
 
-use super::compose::{CallbackBoundaryKind, boundary_callback_arg_mask, compose_callback_into_boundary};
+use super::compose::{
+    CallbackBoundaryKind, CallbackFlow, boundary_callback_arg_mask, compose_callback_into_boundary,
+};
 pub(crate) use super::intrinsics::{
     def_id_is_pure_intrinsic, is_pure_llvm_intrinsic, is_pure_register_intrinsic,
 };
@@ -20,7 +25,8 @@ use super::intrinsics::{
     atomic_intrinsic_ordering_flags, is_atomic_rmw, rustc_intrinsic_requires_caller,
 };
 use super::domains::{
-    ptr_like_pointee, ty_can_carry_unknown_raw, ty_contains_fn_ptr, ty_contains_ptr_or_ref,
+    SmallLocalSet, ptr_like_pointee, ty_can_carry_unknown_raw, ty_contains_fn_ptr,
+    ty_contains_ptr_or_ref, ty_is_mut_outparam_carrier,
 };
 
 enum MaybeOwnedBody<'tcx> {
@@ -103,21 +109,44 @@ fn compose_callback_node<'tcx>(
     let mut next = current;
     if kind == CallbackBoundaryKind::TlsRoot {
         next.role = FnRole::Normal;
-    }
-    for &callee in callees {
-        if let Some(callee_summary) = summaries.get(&callee).copied() {
-            if callee_summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
-                || callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
-            {
-                next.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+        for &callee in callees {
+            if let Some(callee_summary) = summaries.get(&callee).copied() {
+                if callee_summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
+                    || callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
+                {
+                    next.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+                }
+                let arg_mask = boundary_callback_arg_mask(tcx, instance, callee);
+                next = compose_callback_into_boundary(
+                    base,
+                    next,
+                    kind,
+                    callee_summary,
+                    CallbackFlow::uniform(arg_mask, true),
+                );
             }
-            next = compose_callback_into_boundary(
-                base,
-                next,
-                kind,
-                callee_summary,
-                boundary_callback_arg_mask(tcx, instance, callee),
-            );
+        }
+    } else {
+        let edges = trampoline_call_edges(tcx, instance);
+        for edge in edges {
+            if let Some(callee_summary) = summaries.get(&edge.callee).copied() {
+                if callee_summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
+                    || callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
+                {
+                    next.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+                }
+                let flow = match &edge.arg_param_masks {
+                    Some(masks) => CallbackFlow::mapped(
+                        callee_summary,
+                        masks,
+                        edge.arg_reaches_return_mask,
+                        edge.fallback_arg_mask,
+                        edge.reaches_return,
+                    ),
+                    None => CallbackFlow::uniform(edge.fallback_arg_mask, edge.reaches_return),
+                };
+                next = compose_callback_into_boundary(base, next, kind, callee_summary, flow);
+            }
         }
     }
     if tcx.is_mir_available(instance.def_id()) {
@@ -481,9 +510,18 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
             // Collect the wrapped target callee so lowering distinguishes
             // self-instrumented targets (post-call poison on Return) from
             // RequiresCallerDeferral targets.
-        } else if summary.is_boundary()
-            || preempt_root_kind(tcx, instance.def_id())
-                == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
+        } else if summary.is_boundary() {
+            let mut callees: Vec<_> = trampoline_call_edges(tcx, instance)
+                .into_iter()
+                .map(|edge| edge.callee)
+                .collect();
+            dedup_instances(&mut callees);
+            if callees.len() > 1 {
+                callees.sort_by_cached_key(|&callee| instance_sort_key(tcx, callee));
+            }
+            return tcx.arena.alloc_from_iter(callees);
+        } else if preempt_root_kind(tcx, instance.def_id())
+            == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
             let mut callees = callback_instances(tcx, instance);
             dedup_instances(&mut callees);
@@ -1109,4 +1147,468 @@ pub(crate) fn is_unit_or_unit_result<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> b
         }
         _ => false,
     }
+}
+struct TrampolineCallEdge<'tcx> {
+    callee: Instance<'tcx>,
+    arg_param_masks: Option<SmallVec<[u64; 4]>>,
+    arg_reaches_return_mask: u64,
+    fallback_arg_mask: u64,
+    reaches_return: bool,
+}
+
+fn visit_place_locals(place: Place<'_>, mut f: impl FnMut(Local)) {
+    f(place.local);
+    for elem in place.projection {
+        if let ProjectionElem::Index(index_local) = elem {
+            f(index_local);
+        }
+    }
+}
+
+fn visit_operand_locals(operand: &Operand<'_>, mut f: impl FnMut(Local)) {
+    if let Some(place) = operand.place() {
+        visit_place_locals(place, &mut f);
+    }
+}
+
+fn visit_rvalue_locals(rvalue: &Rvalue<'_>, mut f: impl FnMut(Local)) {
+    match rvalue {
+        Rvalue::Use(op, _)
+        | Rvalue::Repeat(op, _)
+        | Rvalue::Cast(_, op, _)
+        | Rvalue::UnaryOp(_, op)
+        | Rvalue::WrapUnsafeBinder(op, _) => visit_operand_locals(op, &mut f),
+        Rvalue::BinaryOp(_, ops) => {
+            visit_operand_locals(&ops.0, &mut f);
+            visit_operand_locals(&ops.1, &mut f);
+        }
+        Rvalue::Ref(_, _, place)
+        | Rvalue::Reborrow(_, _, place)
+        | Rvalue::RawPtr(_, place)
+        | Rvalue::Discriminant(place)
+        | Rvalue::CopyForDeref(place) => visit_place_locals(*place, &mut f),
+        Rvalue::Aggregate(_, operands) => {
+            for op in operands {
+                visit_operand_locals(op, &mut f);
+            }
+        }
+        Rvalue::ThreadLocalRef(_) => {}
+    }
+}
+
+fn trampoline_outparam_mask<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> u64 {
+    let env = TypingEnv::fully_monomorphized();
+    let boundary_ty = instance.ty(tcx, env);
+    if !matches!(boundary_ty.kind(), ty::FnDef(..) | ty::FnPtr(..)) {
+        return u64::MAX;
+    }
+    let sig = tcx.instantiate_bound_regions_with_erased(boundary_ty.fn_sig(tcx));
+    let mut mask = 0u64;
+    for (idx, &input_ty) in sig.inputs().iter().enumerate().take(u64::BITS as usize) {
+        if ty_is_mut_outparam_carrier(tcx, input_ty) {
+            mask |= 1u64 << idx;
+        }
+    }
+    mask
+}
+
+fn unwrap_closure_once_shim<'tcx>(callee: Instance<'tcx>) -> Instance<'tcx> {
+    if let ty::InstanceKind::Shim(ty::ShimKind::ClosureOnce { closure, .. }) = callee.def
+        && let Some(self_ty) = callee.args.types().next()
+        && let ty::Closure(did, closure_args) = self_ty.kind()
+        && did == closure
+    {
+        return Instance::new_raw(did, closure_args);
+    }
+    callee
+}
+
+fn trampoline_call_edges<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+) -> Vec<TrampolineCallEdge<'tcx>> {
+    let outparam_mask = trampoline_outparam_mask(tcx, instance);
+    let env = TypingEnv::fully_monomorphized();
+    if !tcx.is_mir_available(instance.def_id()) {
+        return callback_instances(tcx, instance)
+            .into_iter()
+            .map(|cb| {
+                let mask = boundary_callback_arg_mask(tcx, instance, cb) & outparam_mask;
+                TrampolineCallEdge {
+                    callee: cb,
+                    arg_param_masks: None,
+                    arg_reaches_return_mask: 0,
+                    fallback_arg_mask: mask,
+                    reaches_return: true,
+                }
+            })
+            .collect();
+    }
+
+    let raw_body = tcx.instance_mir(instance.def);
+    let local_count = raw_body.local_decls.len();
+    let mut param_deps: IndexVec<Local, u64> = IndexVec::from_elem_n(0u64, local_count);
+    for idx in 0..raw_body.arg_count.min(u64::BITS as usize) {
+        param_deps[Local::from_usize(idx + 1)] = 1u64 << idx;
+    }
+
+    let mut ref_targets: IndexVec<Local, SmallLocalSet> =
+        IndexVec::from_elem_n(SmallLocalSet::new(), local_count);
+    // Track single-definition tuple aggregates so `FnOnce::call_once(f, (a, b))`
+    // unpacks back to each closure parameter's individual argument dependency.
+    #[derive(Clone)]
+    enum TupleDef {
+        Unset,
+        Single(SmallVec<[SmallVec<[Local; 2]>; 4]>),
+        Multiple,
+    }
+    let mut tuple_defs: IndexVec<Local, TupleDef> =
+        IndexVec::from_elem_n(TupleDef::Unset, local_count);
+
+    for block in raw_body.basic_blocks.iter() {
+        for stmt in &block.statements {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
+            };
+            let (dst, rvalue) = &**assign;
+            if dst.projection.is_empty() {
+                match rvalue {
+                    Rvalue::Ref(_, _, place)
+                    | Rvalue::Reborrow(_, _, place)
+                    | Rvalue::RawPtr(_, place)
+                        if place.projection.is_empty() =>
+                    {
+                        ref_targets[dst.local].insert(place.local, local_count);
+                    }
+                    Rvalue::Aggregate(kind, operands)
+                        if matches!(**kind, AggregateKind::Tuple) =>
+                    {
+                        match &tuple_defs[dst.local] {
+                            TupleDef::Unset => {
+                                let mut elems = SmallVec::new();
+                                for op in operands {
+                                    let mut locals = SmallVec::new();
+                                    visit_operand_locals(op, |local| locals.push(local));
+                                    elems.push(locals);
+                                }
+                                tuple_defs[dst.local] = TupleDef::Single(elems);
+                            }
+                            TupleDef::Single(_) | TupleDef::Multiple => {
+                                tuple_defs[dst.local] = TupleDef::Multiple;
+                            }
+                        }
+                    }
+                    _ => {
+                        if matches!(tuple_defs[dst.local], TupleDef::Single(_)) {
+                            tuple_defs[dst.local] = TupleDef::Multiple;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in raw_body.basic_blocks.iter() {
+            for stmt in &block.statements {
+                let StatementKind::Assign(assign) = &stmt.kind else {
+                    continue;
+                };
+                let (dst, rvalue) = &**assign;
+                if dst.projection.is_empty() {
+                    match rvalue {
+                        Rvalue::Ref(_, _, place)
+                        | Rvalue::Reborrow(_, _, place)
+                        | Rvalue::RawPtr(_, place)
+                            if place.projection.len() == 1
+                                && matches!(place.projection[0], ProjectionElem::Deref) =>
+                        {
+                            let targets = ref_targets[place.local].clone();
+                            changed |= ref_targets[dst.local].extend_from(&targets, local_count);
+                        }
+                        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+                            if let Some(place) = op.place()
+                                && place.projection.is_empty()
+                                && dst.local != place.local
+                            {
+                                let targets = ref_targets[place.local].clone();
+                                changed |=
+                                    ref_targets[dst.local].extend_from(&targets, local_count);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut rhs_mask = 0u64;
+                visit_rvalue_locals(rvalue, |local| rhs_mask |= param_deps[local]);
+                if rhs_mask != 0 {
+                    let prev = param_deps[dst.local];
+                    if (prev | rhs_mask) != prev {
+                        param_deps[dst.local] = prev | rhs_mask;
+                        changed = true;
+                    }
+                    if dst.projection.iter().any(|p| matches!(p, ProjectionElem::Deref)) {
+                        let targets = ref_targets[dst.local].clone();
+                        targets.for_each(|target| {
+                            let tprev = param_deps[target];
+                            if (tprev | rhs_mask) != tprev {
+                                param_deps[target] = tprev | rhs_mask;
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if let TerminatorKind::Call { args, destination, .. } = &block.terminator.kind {
+                let mut args_mask = 0u64;
+                for arg in args {
+                    visit_operand_locals(&arg.node, |local| args_mask |= param_deps[local]);
+                }
+                if args_mask != 0 {
+                    let prev = param_deps[destination.local];
+                    if (prev | args_mask) != prev {
+                        param_deps[destination.local] = prev | args_mask;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut reaches_return = DenseBitSet::new_empty(local_count);
+    reaches_return.insert(RETURN_PLACE);
+    let mut back_changed = true;
+    while back_changed {
+        back_changed = false;
+        for block in raw_body.basic_blocks.iter() {
+            for stmt in &block.statements {
+                let StatementKind::Assign(assign) = &stmt.kind else {
+                    continue;
+                };
+                let (dst, rvalue) = &**assign;
+                let mut dst_reaches = reaches_return.contains(dst.local);
+                if !dst_reaches
+                    && dst.projection.iter().any(|p| matches!(p, ProjectionElem::Deref))
+                {
+                    ref_targets[dst.local].for_each(|target| {
+                        if reaches_return.contains(target) {
+                            dst_reaches = true;
+                        }
+                    });
+                }
+                if dst_reaches {
+                    visit_rvalue_locals(rvalue, |local| {
+                        if reaches_return.insert(local) {
+                            back_changed = true;
+                        }
+                    });
+                }
+            }
+            if let TerminatorKind::Call { args, destination, .. } = &block.terminator.kind
+                && reaches_return.contains(destination.local)
+            {
+                for arg in args {
+                    visit_operand_locals(&arg.node, |local| {
+                        if reaches_return.insert(local) {
+                            back_changed = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let local_reaches_return = |local: Local| -> bool {
+        if reaches_return.contains(local) {
+            return true;
+        }
+        let mut hit = false;
+        ref_targets[local].for_each(|target| {
+            if reaches_return.contains(target) {
+                hit = true;
+            }
+        });
+        hit
+    };
+
+    let needs_inst = instance_needs_mir_instantiation(instance);
+    let mut edges = Vec::new();
+    let mut covered_callees = FxHashSet::default();
+    let mut covered_param_mask = 0u64;
+    let mut skipped_uninstrumented_param_mask = 0u64;
+
+    if !instance.args.is_empty() {
+        for block in raw_body.basic_blocks.iter() {
+            let (func, args, call_reaches_return) = match &block.terminator.kind {
+                TerminatorKind::Call { func, args, destination, .. } => {
+                    (func, &**args, reaches_return.contains(destination.local))
+                }
+                TerminatorKind::TailCall { func, args, .. } => (func, &**args, true),
+                _ => continue,
+            };
+            let raw_func_ty = func.ty(&raw_body.local_decls, tcx);
+            if !raw_func_ty.has_param() {
+                continue;
+            }
+            let mut func_ty = raw_func_ty;
+            if needs_inst {
+                func_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    env,
+                    ty::EarlyBinder::bind(tcx, func_ty),
+                );
+            }
+            let ty::FnDef(def_id, fn_args) = func_ty.kind() else {
+                continue;
+            };
+            let Some(fn_args) = fn_args.no_bound_vars() else {
+                continue;
+            };
+            let Ok(Some(resolved)) = Instance::try_resolve(tcx, env, def_id, fn_args) else {
+                continue;
+            };
+            let callee = unwrap_closure_once_shim(resolved);
+            let callee_def_id = callee.def_id();
+            if callee == instance
+                || is_preempt_runtime_attr(tcx, callee_def_id)
+                || preempt_root_kind(tcx, callee_def_id).is_some()
+                || tcx.is_foreign_item(callee_def_id)
+                || tcx.intrinsic(callee_def_id).is_some()
+            {
+                continue;
+            }
+
+            let mut raw_all_args_mask = 0u64;
+            for arg in args {
+                visit_operand_locals(&arg.node, |local| raw_all_args_mask |= param_deps[local]);
+            }
+
+            if has_preempt_uninstrumented_attr(tcx, callee_def_id)
+                && !is_preempt_uninstrumented_trampoline(tcx, callee_def_id)
+            {
+                skipped_uninstrumented_param_mask |= raw_all_args_mask;
+                continue;
+            }
+
+            if !call_reaches_return && raw_all_args_mask == 0 {
+                continue;
+            }
+
+            let mut arg_param_masks: SmallVec<[u64; 4]> = SmallVec::new();
+            let mut arg_reaches_return_mask = 0u64;
+            let mut fallback_arg_mask = 0u64;
+
+            let is_closure_call =
+                matches!(callee.def, ty::InstanceKind::Item(did) if tcx.def_kind(did) == DefKind::Closure);
+            if is_closure_call && args.len() == 2 {
+                let mut self_mask = 0u64;
+                let mut self_reaches = false;
+                visit_operand_locals(&args[0].node, |local| {
+                    self_mask |= param_deps[local];
+                    self_reaches |= local_reaches_return(local);
+                });
+                arg_param_masks.push(self_mask & outparam_mask);
+                if self_reaches {
+                    arg_reaches_return_mask |= 1u64;
+                }
+
+                if let Some(tuple_place) = args[1].node.place()
+                    && tuple_place.projection.is_empty()
+                    && let TupleDef::Single(elems) = &tuple_defs[tuple_place.local]
+                {
+                    for (elem_idx, locals) in elems.iter().enumerate() {
+                        let mut elem_mask = 0u64;
+                        let mut elem_reaches = false;
+                        for &local in locals {
+                            elem_mask |= param_deps[local];
+                            elem_reaches |= local_reaches_return(local);
+                        }
+                        arg_param_masks.push(elem_mask & outparam_mask);
+                        let bit = elem_idx + 1;
+                        if elem_reaches && bit < u64::BITS as usize {
+                            arg_reaches_return_mask |= 1u64 << bit;
+                        }
+                    }
+                } else {
+                    let mut tuple_mask = 0u64;
+                    visit_operand_locals(&args[1].node, |local| {
+                        tuple_mask |= param_deps[local];
+                    });
+                    fallback_arg_mask = tuple_mask & outparam_mask;
+                }
+            } else {
+                for (arg_idx, arg) in args.iter().enumerate() {
+                    let mut mask = 0u64;
+                    let mut reaches = false;
+                    visit_operand_locals(&arg.node, |local| {
+                        mask |= param_deps[local];
+                        reaches |= local_reaches_return(local);
+                    });
+                    arg_param_masks.push(mask & outparam_mask);
+                    if reaches && arg_idx < u64::BITS as usize {
+                        arg_reaches_return_mask |= 1u64 << arg_idx;
+                    }
+                }
+            }
+
+            covered_callees.insert(callee);
+            covered_param_mask |= raw_all_args_mask;
+            edges.push(TrampolineCallEdge {
+                callee,
+                arg_param_masks: Some(arg_param_masks),
+                arg_reaches_return_mask,
+                fallback_arg_mask,
+                reaches_return: call_reaches_return,
+            });
+        }
+    }
+
+    for cb in callback_instances(tcx, instance) {
+        let cb_arg_mask = boundary_callback_arg_mask(tcx, instance, cb);
+        let covered = covered_callees.contains(&cb)
+            || ((cb_arg_mask & covered_param_mask) != 0
+                && (cb_arg_mask & skipped_uninstrumented_param_mask) == 0);
+        if covered {
+            continue;
+        }
+        let cb_returns_unit = match cb.ty(tcx, env).kind() {
+            ty::Closure(_, args) => {
+                let out = tcx.instantiate_bound_regions_with_erased(args.as_closure().sig()).output();
+                is_unit_or_unit_result(tcx, out)
+            }
+            ty::FnDef(..) => {
+                let out = tcx.instantiate_bound_regions_with_erased(cb.ty(tcx, env).fn_sig(tcx)).output();
+                is_unit_or_unit_result(tcx, out)
+            }
+            _ => false,
+        };
+        if matches!(cb.def, ty::InstanceKind::Item(did) if tcx.def_kind(did) == DefKind::Closure) {
+            // Bit 0 (`self`) maps to the callback closure parameter; higher bits
+            // map to any mutable out-parameters passed to skipped uninstrumented
+            // helpers (such as `slot: &mut T` in `try_scope_ref_cell`), staying 0
+            // when state is moved by value.
+            let mut masks = SmallVec::new();
+            masks.push(cb_arg_mask & outparam_mask);
+            let other_outparams = (skipped_uninstrumented_param_mask & !cb_arg_mask) & outparam_mask;
+            edges.push(TrampolineCallEdge {
+                callee: cb,
+                arg_param_masks: Some(masks),
+                arg_reaches_return_mask: 0,
+                fallback_arg_mask: other_outparams,
+                reaches_return: !cb_returns_unit,
+            });
+        } else {
+            edges.push(TrampolineCallEdge {
+                callee: cb,
+                arg_param_masks: None,
+                arg_reaches_return_mask: 0,
+                fallback_arg_mask: cb_arg_mask & outparam_mask,
+                reaches_return: !cb_returns_unit,
+            });
+        }
+    }
+
+    edges
 }

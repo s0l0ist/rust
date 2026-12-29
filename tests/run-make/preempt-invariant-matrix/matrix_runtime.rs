@@ -1,0 +1,891 @@
+#![feature(preempt, preempt_uninstrumented, cell_leak)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::future::Future;
+use std::mem::{self, ManuallyDrop};
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::ptr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::preempt::{check_poll_boundary_depth, clear_poison, depth, DeferGuard};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+const MODE: &str = match option_env!("MATRIX_MODE") { Some(value) => value, None => "hybrid" };
+
+thread_local! {
+    static TLS_CELL: Cell<u64> = const { Cell::new(11) };
+    static TLS_REF: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static TLS_RC: Rc<u64> = Rc::new(17);
+    static THREAD_SLOT: Cell<Option<CopyThreadSlot>> = const { Cell::new(None) };
+}
+static CALLBACK_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static mut RAW_COPY_SOURCE: u64 = 0x51;
+
+#[derive(Clone, Copy)]
+enum RawDiscriminant { First(u64), Second(u64) }
+static mut RAW_DISCRIMINANT: RawDiscriminant = RawDiscriminant::Second(7);
+
+#[derive(Clone, Copy)]
+struct CopyThreadSlot { index: usize }
+
+#[inline(never)]
+fn current_slot() -> CopyThreadSlot {
+    THREAD_SLOT.with(|cell| {
+        if let Some(slot) = cell.get() {
+            slot
+        } else {
+            let slot = CopyThreadSlot { index: 0 };
+            cell.set(Some(slot));
+            slot
+        }
+    })
+}
+
+fn deferred() -> bool { MODE != "off" }
+fn expect_live() { if deferred() { assert!(depth() > 0, "expected active deferral"); } }
+fn expect_clean() { assert_eq!(check_poll_boundary_depth(), (0, false)); }
+fn expect_poison() { if deferred() { assert!(check_poll_boundary_depth().1, "expected poison"); } }
+
+struct FakeThreadLocal<T> { slots: Vec<T> }
+unsafe impl<T: Send> Sync for FakeThreadLocal<T> {}
+
+#[inline(never)]
+fn get_slot<T>(pool: &FakeThreadLocal<T>) -> &T {
+    let slot = current_slot();
+    &pool.slots[slot.index]
+}
+
+#[inline(always)]
+fn get_slot_inline<T>(pool: &FakeThreadLocal<T>) -> &T {
+    let slot = current_slot();
+    &pool.slots[slot.index]
+}
+
+#[inline(never)]
+fn pool_push(pool: &FakeThreadLocal<RefCell<Vec<u64>>>, value: u64, observed: &mut usize) {
+    let mut borrow = get_slot(pool).borrow_mut();
+    *observed = depth();
+    borrow.push(value);
+}
+
+#[inline(never)]
+fn pool_push_inline(pool: &FakeThreadLocal<RefCell<Vec<u64>>>, value: u64, observed: &mut usize) {
+    let mut borrow = get_slot_inline(pool).borrow_mut();
+    *observed = depth();
+    borrow.push(value);
+}
+
+#[inline(never)]
+fn cell_pool_touch(pool: &FakeThreadLocal<Cell<u64>>, observed: &mut usize) {
+    let cell = get_slot(pool);
+    *observed = depth();
+    cell.set(cell.get() + 1);
+}
+
+#[inline(never)]
+fn cell_pool_touch_inline(pool: &FakeThreadLocal<Cell<u64>>, observed: &mut usize) {
+    let cell = get_slot_inline(pool);
+    *observed = depth();
+    cell.set(cell.get() + 1);
+}
+
+struct MyMutex<T> { locked: AtomicBool, value: std::cell::UnsafeCell<T> }
+unsafe impl<T: Send> Sync for MyMutex<T> {}
+impl<T> MyMutex<T> {
+    fn new(value: T) -> Self { Self { locked: AtomicBool::new(false), value: std::cell::UnsafeCell::new(value) } }
+    #[inline]
+    fn lock(&self) -> MyMutexGuard<'_, T> {
+        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::hint::spin_loop(); }
+        MyMutexGuard { lock: self, _not_send: std::marker::PhantomData }
+    }
+}
+struct MyMutexGuard<'a, T> { lock: &'a MyMutex<T>, _not_send: std::marker::PhantomData<*mut ()> }
+impl<T> Deref for MyMutexGuard<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.lock.value.get() } } }
+impl<T> DerefMut for MyMutexGuard<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.value.get() } } }
+impl<T> Drop for MyMutexGuard<'_, T> { fn drop(&mut self) { self.lock.locked.store(false, Ordering::Release); } }
+
+struct MyRwLock<T> { locked: AtomicBool, value: std::cell::UnsafeCell<T> }
+unsafe impl<T: Send> Sync for MyRwLock<T> {}
+impl<T> MyRwLock<T> {
+    fn new(value: T) -> Self { Self { locked: AtomicBool::new(false), value: std::cell::UnsafeCell::new(value) } }
+    #[inline]
+    fn write(&self) -> MyRwGuard<'_, T> {
+        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::hint::spin_loop(); }
+        MyRwGuard { lock: self, _not_send: std::marker::PhantomData }
+    }
+}
+struct MyRwGuard<'a, T> { lock: &'a MyRwLock<T>, _not_send: std::marker::PhantomData<*mut ()> }
+impl<T> Deref for MyRwGuard<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.lock.value.get() } } }
+impl<T> DerefMut for MyRwGuard<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.value.get() } } }
+impl<T> Drop for MyRwGuard<'_, T> { fn drop(&mut self) { self.lock.locked.store(false, Ordering::Release); } }
+
+struct GuardPair<'a> { guard: MyMutexGuard<'a, u64>, unrelated: u64 }
+struct Inner { a: MyMutex<Vec<u64>>, b: MyMutex<u64> }
+struct Outer { inner: Inner }
+struct InternalLockDrop<'a> { lock: &'a MyMutex<u64> }
+impl Drop for InternalLockDrop<'_> {
+    fn drop(&mut self) { let guard = self.lock.lock(); expect_live(); drop(guard); expect_clean(); }
+}
+
+#[inline(never)]
+fn guard_return(lock: &MyMutex<u64>) -> MyMutexGuard<'_, u64> { lock.lock() }
+#[inline(never)]
+fn recursive_guard(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> {
+    if n == 0 { Some(lock.lock()) } else { recursive_guard(lock, n - 1) }
+}
+#[inline(never)]
+fn recursive_even(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> {
+    if n == 0 { Some(lock.lock()) } else { recursive_odd(lock, n - 1) }
+}
+#[inline(never)]
+fn recursive_odd(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> {
+    if n == 0 { Some(lock.lock()) } else { recursive_even(lock, n - 1) }
+}
+#[inline(never)]
+fn scc6_0(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> { if n == 0 { Some(lock.lock()) } else { scc6_1(lock, n - 1) } }
+#[inline(never)]
+fn scc6_1(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> { if n == 0 { Some(lock.lock()) } else { scc6_2(lock, n - 1) } }
+#[inline(never)]
+fn scc6_2(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> { if n == 0 { Some(lock.lock()) } else { scc6_3(lock, n - 1) } }
+#[inline(never)]
+fn scc6_3(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> { if n == 0 { Some(lock.lock()) } else { scc6_4(lock, n - 1) } }
+#[inline(never)]
+fn scc6_4(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> { if n == 0 { Some(lock.lock()) } else { scc6_5(lock, n - 1) } }
+#[inline(never)]
+fn scc6_5(lock: &MyMutex<u64>, n: u8) -> Option<MyMutexGuard<'_, u64>> { if n == 0 { Some(lock.lock()) } else { scc6_0(lock, n - 1) } }
+
+#[inline(never)]
+fn scc8_0(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_1(lock, n) }
+#[inline(never)]
+fn scc8_1(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_2(lock, n) }
+#[inline(never)]
+fn scc8_2(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_3(lock, n) }
+#[inline(never)]
+fn scc8_3(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_4(lock, n) }
+#[inline(never)]
+fn scc8_4(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_5(lock, n) }
+#[inline(never)]
+fn scc8_5(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_6(lock, n) }
+#[inline(never)]
+fn scc8_6(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> { scc8_7(lock, n) }
+#[inline(never)]
+fn scc8_7(lock: &MyMutex<u64>, n: u8) -> MyMutexGuard<'_, u64> {
+    if n == 0 { lock.lock() } else { scc8_0(lock, n - 1) }
+}
+
+struct HoldingFuture<'a> {
+    lock: &'a MyMutex<u64>,
+    guard: Option<MyMutexGuard<'a, u64>>,
+    step: u8,
+}
+impl Future for HoldingFuture<'_> {
+    type Output = u64;
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        if this.step == 0 {
+            this.guard = Some(this.lock.lock());
+            this.step = 1;
+            Poll::Pending
+        } else {
+            this.guard = None;
+            Poll::Ready(77)
+        }
+    }
+}
+
+unsafe fn noop_waker_clone(_: *const ()) -> RawWaker {
+    RawWaker::new(ptr::null(), &NOOP_WAKER_VTABLE)
+}
+unsafe fn noop_waker_wake(_: *const ()) {}
+static NOOP_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    noop_waker_clone, noop_waker_wake, noop_waker_wake, noop_waker_wake,
+);
+fn noop_waker() -> Waker {
+    unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &NOOP_WAKER_VTABLE)) }
+}
+fn clear_poison_if_set() {
+    if check_poll_boundary_depth().1 { let _ = clear_poison(); }
+}
+#[inline]
+fn inline_acquire(lock: &MyMutex<Vec<u64>>) -> MyMutexGuard<'_, Vec<u64>> { lock.lock() }
+
+fn m1_tls_aliasing() {
+    let escaped = TLS_CELL.with(|cell| cell as *const Cell<u64>);
+    expect_live();
+    unsafe { assert_eq!((*escaped).get(), 11); }
+    drop(escaped);
+    expect_clean();
+    let optional = TLS_CELL.with(|cell| Some(cell as *const Cell<u64>));
+    expect_live();
+    std::hint::black_box(optional);
+    drop(optional);
+    expect_clean();
+    struct Holder(*const Cell<u64>);
+    let holder = TLS_CELL.with(|cell| Holder(cell as *const Cell<u64>));
+    expect_live();
+    std::hint::black_box(holder.0);
+    drop(holder);
+    expect_clean();
+    let mut out = ptr::null();
+    TLS_CELL.with(|cell| out = cell as *const Cell<u64>);
+    expect_live();
+    std::hint::black_box(out);
+    out = ptr::null();
+    std::hint::black_box(out);
+    expect_clean();
+    let mut left = ptr::null();
+    let mut right = ptr::null();
+    let selected = if std::hint::black_box(true) { &mut left } else { &mut right };
+    TLS_CELL.with(|cell| *selected = cell as *const Cell<u64>);
+    expect_live();
+    std::hint::black_box((left, right));
+    left = ptr::null(); right = ptr::null();
+    std::hint::black_box((left, right));
+    expect_clean();
+    let closure = TLS_CELL.with(|cell| { let raw = cell as *const Cell<u64>; move || unsafe { (*raw).get() } });
+    expect_live();
+    assert_eq!(closure(), 11);
+    drop(closure);
+    expect_clean();
+    TLS_REF.with(|cell| { expect_live(); let borrow = cell.borrow(); assert!(borrow.is_empty()); drop(borrow); });
+    expect_clean();
+    let cloned = TLS_RC.with(Rc::clone);
+    expect_live(); assert_eq!(*cloned, 17); drop(cloned); expect_clean();
+    TLS_RC.with(|value| { expect_live(); let cloned = Rc::clone(value); assert_eq!(*cloned, 17); drop(cloned); });
+    expect_clean();
+}
+
+fn m2_tls_indexed_pool_baseline() {
+    let refs = FakeThreadLocal { slots: vec![RefCell::new(Vec::new())] };
+    let mut seen = 0;
+    pool_push(&refs, 3, &mut seen);
+    assert_eq!(seen > 0, deferred());
+    expect_clean();
+    pool_push_inline(&refs, 5, &mut seen);
+    assert_eq!(seen > 0, deferred());
+    expect_clean();
+    let cells = FakeThreadLocal { slots: vec![Cell::new(7)] };
+    cell_pool_touch(&cells, &mut seen);
+    assert_eq!(seen > 0, deferred());
+    expect_clean();
+    let plain = TLS_CELL.with(Cell::get);
+    assert_eq!(plain, 11);
+    assert_eq!(depth(), 0);
+}
+
+fn m2_inlined_tls_indexed_cell_pool() {
+    let cells = FakeThreadLocal { slots: vec![Cell::new(7)] };
+    let mut seen = 0;
+    cell_pool_touch_inline(&cells, &mut seen);
+    assert_eq!(seen > 0, deferred());
+    expect_clean();
+}
+
+fn m2_task_private_refcell_borrow() {
+    let local = RefCell::new(vec![1_u64]);
+    let borrowed = local.borrow();
+    assert_eq!(depth(), 0);
+    assert!(!check_poll_boundary_depth().1);
+    drop(borrowed);
+    expect_clean();
+}
+fn m2_task_private_refcell_borrow_mut() {
+    let local = RefCell::new(vec![1_u64]);
+    let mut borrowed = local.borrow_mut();
+    assert_eq!(depth(), 0);
+    borrowed.push(2);
+    drop(borrowed);
+    expect_clean();
+}
+fn m2_task_private_map_split() {
+    let local = RefCell::new((1_u64, 2_u64));
+    let guard = local.borrow();
+    let (a, b) = std::cell::Ref::map_split(guard, |pair| (&pair.0, &pair.1));
+    assert_eq!(depth(), 0);
+    assert_eq!((*a, *b), (1, 2));
+    drop((a, b));
+    expect_clean();
+}
+fn m2_task_private_ref_leak() {
+    let local = RefCell::new(9_u64);
+    let guard = local.borrow();
+    let leaked = std::cell::Ref::leak(guard);
+    assert_eq!(depth(), 0);
+    assert!(!check_poll_boundary_depth().1);
+    assert_eq!(*leaked, 9);
+}
+
+fn m3_stack_slice_raw_loop() {
+    let data = [2_u64, 3, 5, 7];
+    let raw = data.as_ptr();
+    let mut sum = 0;
+    for i in 0..data.len() { unsafe { sum += *raw.add(i); } }
+    assert_eq!(sum, 17);
+    assert_eq!(depth(), 0);
+}
+fn m3_null_sentinel() {
+    let sentinel = 4096usize as *const u64;
+    assert!(!sentinel.is_null());
+    std::hint::black_box(sentinel);
+    assert_eq!(depth(), 0);
+}
+fn m3_unknown_raw_deref_defers() {
+    let local = 99_u64;
+    let addr = std::hint::black_box(&local as *const u64 as usize);
+    let ptr = addr as *const u64;
+    let mut observed = 0;
+    #[inline(never)]
+    unsafe fn read_unknown(p: *const u64, seen: &mut usize) -> u64 {
+        let v = unsafe { *p };
+        *seen = depth();
+        v
+    }
+    let val = unsafe { read_unknown(ptr, &mut observed) };
+    assert_eq!(val, 99);
+    assert_eq!(observed > 0, deferred());
+    expect_clean();
+}
+fn m3_static_mut_and_owned_send() {
+    static mut VALUE: u64 = 4;
+    unsafe { let value = ptr::addr_of_mut!(VALUE); let old = *value; *value = old.wrapping_add(1); assert_eq!(*value, 5); }
+    let owned = vec![1_u64, 2, 3];
+    let moved = std::thread::spawn(move || owned.into_iter().sum::<u64>()).join().unwrap();
+    assert_eq!(moved, 6);
+    expect_clean();
+}
+fn m3_evil_send_tls_pointer() {
+    struct EvilSendPtr(*mut u64);
+    unsafe impl Send for EvilSendPtr {}
+    let evil = TLS_CELL.with(|cell| EvilSendPtr(cell.as_ptr()));
+    expect_live();
+    std::hint::black_box(evil.0);
+    drop(evil);
+    expect_clean();
+}
+
+fn s1_std_mutex_rwlock() {
+    let mutex = Mutex::new(3_u64);
+    let mut guard = mutex.lock().unwrap(); expect_live(); *guard += 1; drop(guard); expect_clean();
+    let rw = RwLock::new(5_u64);
+    let read = rw.read().unwrap(); expect_live(); assert_eq!(*read, 5); drop(read); expect_clean();
+    let mut write = rw.write().unwrap(); expect_live(); *write += 1; drop(write); expect_clean();
+}
+fn s1_custom_direct_option_result_struct_tuple() {
+    let lock = MyMutex::new(7_u64);
+    let direct = guard_return(&lock); expect_live(); drop(direct); expect_clean();
+    let before = depth(); let option = Some(lock.lock()); let during = depth();
+    assert_eq!(before, 0); assert_eq!(during > 0, deferred()); drop(option); expect_clean();
+    let result: Result<MyMutexGuard<'_, u64>, ()> = Ok(lock.lock()); expect_live(); drop(result); expect_clean();
+    let pair = GuardPair { guard: lock.lock(), unrelated: 13 };
+    expect_live(); assert_eq!(pair.unrelated, 13);
+    let GuardPair { guard, unrelated } = pair;
+    assert_eq!(unrelated, 13); drop(guard); expect_clean();
+    let tuple = (lock.lock(), 19_u64); expect_live(); assert_eq!(tuple.1, 19); drop(tuple); expect_clean();
+}
+fn s1_option_none_and_partial_drop() {
+    let lock = MyMutex::new(1_u64);
+    let mut slot: Option<MyMutexGuard<'_, u64>> = None;
+    assert_eq!(depth(), 0);
+    assert!(slot.is_none()); expect_clean();
+    slot = Some(lock.lock()); expect_live();
+    slot = None; assert!(slot.is_none()); assert_eq!(depth(), 0); expect_clean();
+    let pair = (lock.lock(), 23_u64); expect_live();
+    let value = pair.1; assert_eq!(value, 23); drop(pair.0); expect_clean();
+}
+fn s1_collections_and_outparams() {
+    let boxed = vec![MyRwLock::new(1_u64), MyRwLock::new(2)].into_boxed_slice();
+    let guard = boxed[0].write(); expect_live(); drop(guard); expect_clean();
+    let mut map = HashMap::new(); map.insert(4_u64, MyRwLock::new(8_u64));
+    let guard = map.get(&4).unwrap().write(); expect_live(); drop(guard); expect_clean();
+    let lock = MyMutex::new(9_u64);
+    let mut out: Option<MyMutexGuard<'_, u64>> = None;
+    fn fill<'a>(lock: &'a MyMutex<u64>, out: &mut Option<MyMutexGuard<'a, u64>>) { *out = Some(lock.lock()); }
+    fill(&lock, &mut out); expect_live(); out = None; expect_clean();
+    let mut a = None; let mut b = None;
+    let selected = if std::hint::black_box(true) { &mut a } else { &mut b };
+    *selected = Some(lock.lock()); expect_live(); a = None; b = None; expect_clean();
+}
+fn s1_closure_inline_nested_scc() {
+    let lock = MyMutex::new(vec![1_u64]);
+    let closure = || lock.lock(); let guard = closure(); expect_live(); drop(guard); expect_clean();
+    let mut guard = inline_acquire(&lock); expect_live(); guard.push(2); drop(guard); expect_clean();
+    let outer = Outer { inner: Inner { a: MyMutex::new(Vec::new()), b: MyMutex::new(3) } };
+    let mut a = outer.inner.a.lock(); let b = outer.inner.b.lock(); expect_live(); drop(b);
+    a.push(5); expect_live(); drop(a); expect_clean();
+    let recursive = recursive_guard(&outer.inner.b, 3); expect_live(); drop(recursive); expect_clean();
+    let mutual = recursive_even(&outer.inner.b, 4); expect_live(); drop(mutual); expect_clean();
+}
+fn s2_custom_rwlock_shapes() {
+    let lock = MyRwLock::new(vec![2_u64]);
+    let mut guard = lock.write(); expect_live(); guard.push(3); drop(guard); expect_clean();
+    let pair = (lock.write(), 29_u64); expect_live(); assert_eq!(pair.1, 29); drop(pair.0); expect_clean();
+}
+fn s3_thread_id_critical_section() {
+    #[inline(never)]
+    fn run_thread_id_branch() {
+        let id = std::thread::current().id();
+        std::hint::black_box(&id);
+        expect_live();
+        if id == std::thread::current().id() {
+            expect_live();
+        }
+    }
+    run_thread_id_branch();
+    expect_clean();
+}
+fn s4_refcounts_and_internal_drop() {
+    let arc = Arc::new(31_u64); let cloned = Arc::clone(&arc); assert_eq!(Arc::strong_count(&arc), 2); assert_eq!(depth(), 0); drop(cloned); assert_eq!(depth(), 0); expect_clean();
+    let lock = MyMutex::new(1_u64); let resource = InternalLockDrop { lock: &lock };
+    assert_eq!(depth(), 0); drop(resource); expect_clean();
+}
+
+struct DepthDrop;
+impl Drop for DepthDrop { fn drop(&mut self) { if deferred() { assert!(depth() >= 1); } } }
+fn c1_early_return_and_unwind() {
+    fn early(lock: &MyMutex<u64>, leave: bool) { let guard = lock.lock(); if leave { drop(guard); return; } drop(guard); }
+    let lock = MyMutex::new(1_u64); early(&lock, true); expect_clean();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _guard = lock.lock(); let _drop = DepthDrop; expect_live(); panic!("matrix unwind"); }));
+    assert!(result.is_err()); expect_clean();
+}
+fn c1_forget_guard_and_tls_pointer_poison() {
+    let lock = MyMutex::new(1_u64); mem::forget(lock.lock());
+    if deferred() { expect_poison(); }
+}
+fn c1_forget_tls_pointer_poison() {
+    let ptr = TLS_CELL.with(|cell| cell.as_ptr());
+    std::hint::black_box(ptr);
+    mem::forget(ptr);
+    if deferred() { expect_poison(); }
+}
+fn c1_tls_pointer_addr_poison() {
+    let ptr = TLS_CELL.with(|cell| cell.as_ptr());
+    let _ = std::hint::black_box(ptr.addr());
+    if deferred() { expect_poison(); }
+}
+fn c1_manuallydrop_guard_and_addr_poison() {
+    let lock = MyMutex::new(1_u64); let _guard = ManuallyDrop::new(lock.lock());
+    if deferred() { expect_poison(); }
+    let ptr = TLS_CELL.with(|cell| cell.as_ptr());
+    let _ = std::hint::black_box(ptr.addr());
+    if deferred() { expect_poison(); }
+}
+fn c1_cold_poison_hot_paths_orthogonal() {
+    #[inline(never)] fn cold(poison: bool) { if poison { mem::forget(DeferGuard::new()); } }
+    #[inline(never)] fn cold_guard(lock: &MyMutex<u64>, poison: bool) -> MyMutexGuard<'_, u64> { cold(poison); lock.lock() }
+    #[inline(never)] fn cold_out(slot: &mut *mut u64, poison: bool) { cold(poison); TLS_CELL.with(|cell| *slot = cell.as_ptr()); }
+    cold(false); assert_eq!(depth(), 0); assert!(!check_poll_boundary_depth().1);
+    let lock = MyMutex::new(3_u64); let guard = cold_guard(&lock, false); expect_live(); assert!(!check_poll_boundary_depth().1); drop(guard);
+    let mut out = ptr::null_mut(); cold_out(&mut out, false); expect_live(); assert!(!check_poll_boundary_depth().1);
+    std::hint::black_box(out);
+    out = ptr::null_mut(); std::hint::black_box(out); expect_clean();
+    cold(true); if deferred() { expect_poison(); }
+}
+
+trait Dispatch { fn value(&self) -> u64; fn stash(&self, out: &mut *const Cell<u64>); }
+struct PlainDispatch;
+impl Dispatch for PlainDispatch {
+    fn value(&self) -> u64 { 41 }
+    fn stash(&self, out: &mut *const Cell<u64>) { TLS_CELL.with(|cell| *out = cell as *const Cell<u64>); }
+}
+#[inline(never)] fn dyn_call(value: &dyn Dispatch) -> u64 { value.value() }
+#[inline(never)] fn dyn_stash(value: &dyn Dispatch, out: &mut *const Cell<u64>) { value.stash(out); }
+fn plain_fn() -> u64 { 43 }
+fn c2_dyn_and_function_pointer() {
+    let value = PlainDispatch; assert_eq!(dyn_call(&value), 41); assert_eq!(depth(), 0); expect_clean();
+    let call: fn() -> u64 = plain_fn; assert_eq!(call(), 43); assert_eq!(depth(), 0); expect_clean();
+    let mut out = ptr::null(); dyn_stash(&value, &mut out); expect_poison();
+    if deferred() { assert!(clear_poison()); } else { let _ = clear_poison(); }
+    out = ptr::null(); let _ = out;
+    #[inline(never)]
+    fn cold_poison(cold: bool) -> (usize, bool) {
+        if cold { mem::forget(DeferGuard::new()); }
+        check_poll_boundary_depth()
+    }
+    let indirect: fn(bool) -> (usize, bool) = cold_poison;
+    assert_eq!(indirect(false), (0, false));
+    assert_eq!(indirect(true).1, deferred());
+}
+fn c2_return_and_args_obligations() {
+    let std_lock = Mutex::new(1_u64);
+    #[inline(never)] fn std_guard_return(lock: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> { lock.lock().unwrap() }
+    let std_call: fn(&Mutex<u64>) -> std::sync::MutexGuard<'_, u64> = std_guard_return;
+    let std_guard = std_call(&std_lock); expect_live(); assert!(!check_poll_boundary_depth().1); drop(std_guard); expect_clean();
+    let lock = MyMutex::new(1_u64); let call: fn(&MyMutex<u64>) -> MyMutexGuard<'_, u64> = guard_return;
+    let guard = call(&lock);
+    if deferred() { assert!(depth() > 0 || check_poll_boundary_depth().1); }
+    drop(guard);
+    if deferred() { assert!(clear_poison()); }
+    expect_clean();
+    let mut out = ptr::null(); TLS_CELL.with(|cell| out = cell as *const Cell<u64>); expect_live();
+    std::hint::black_box(out);
+    out = ptr::null(); std::hint::black_box(out); expect_clean();
+}
+#[preempt_uninstrumented(trampoline)]
+#[inline(never)]
+fn run_trampoline<R>(f: impl FnOnce() -> R) -> R { f() }
+fn c3_trampoline_propagation() {
+    let lock = MyMutex::new(1_u64);
+    let guard = run_trampoline(|| lock.lock());
+    expect_live(); drop(guard); expect_clean();
+    let mut out = ptr::null();
+    run_trampoline(|| { out = TLS_CELL.with(|cell| cell as *const Cell<u64>); });
+    expect_live(); std::hint::black_box(out); out = ptr::null(); std::hint::black_box(out); expect_clean();
+    run_trampoline(|| { mem::forget(DeferGuard::new()); });
+    if deferred() { expect_poison(); }
+}
+#[inline(never)]
+extern "C" fn ffi_requires_caller_deferral_target(callback: extern "C" fn()) { callback(); }
+extern "C" fn ffi_noop() { CALLBACK_DEPTH.store(depth(), Ordering::Relaxed); }
+#[unsafe(no_mangle)]
+extern "C" fn matrix_ffi_requires_caller_deferral(callback: extern "C" fn()) { ffi_requires_caller_deferral_target(callback); }
+#[repr(C)] struct CallbackBox { cb: fn() }
+#[allow(improper_ctypes_definitions)]
+#[unsafe(no_mangle)]
+extern "C" fn matrix_ffi_return_callback_box() -> CallbackBox { CallbackBox { cb: ffi_callback_target } }
+fn ffi_callback_target() { CALLBACK_DEPTH.store(depth(), Ordering::Relaxed); }
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    #[link_name = "matrix_ffi_requires_caller_deferral"]
+    fn ffi_requires_caller_deferral(callback: extern "C" fn());
+    #[link_name = "matrix_ffi_return_callback_box"]
+    fn ffi_return_callback_box() -> CallbackBox;
+}
+fn c4_ffi_callback_deferral() {
+    CALLBACK_DEPTH.store(0, Ordering::Relaxed);
+    unsafe { ffi_requires_caller_deferral(ffi_noop); }
+    assert_eq!(CALLBACK_DEPTH.load(Ordering::Relaxed) > 0, deferred()); expect_clean();
+    CALLBACK_DEPTH.store(0, Ordering::Relaxed);
+    let callback = unsafe { ffi_return_callback_box() };
+    (callback.cb)(); assert_eq!(CALLBACK_DEPTH.load(Ordering::Relaxed) > 0, deferred()); expect_clean();
+}
+
+fn c5_copy_nonoverlapping_tls_and_private() {
+    let left = [3_u64, 5, 8];
+    let mut right = [0_u64; 3];
+    unsafe { ptr::copy_nonoverlapping(left.as_ptr(), right.as_mut_ptr(), left.len()); }
+    assert_eq!(right, left);
+    assert_eq!(depth(), 0);
+
+    let mut source = TLS_CELL.with(|cell| cell as *const Cell<u64>);
+    let mut dst = ptr::null();
+    unsafe { ptr::copy_nonoverlapping(&source, &mut dst, 1); }
+    source = ptr::null();
+    std::hint::black_box(source);
+    expect_live();
+    std::hint::black_box(dst);
+    dst = ptr::null();
+    std::hint::black_box(dst);
+    expect_clean();
+
+    let source = ptr::addr_of!(RAW_COPY_SOURCE);
+    let mut copied = 0_u64;
+    unsafe { ptr::copy_nonoverlapping(source, &mut copied, 1); }
+    std::hint::black_box(copied);
+    assert_eq!(copied, 0x51);
+    expect_clean();
+}
+
+#[inline(never)]
+fn read_raw_discriminant(source: *const RawDiscriminant) -> usize {
+    let value = unsafe { mem::discriminant(&*source) };
+    let observed = depth();
+    std::hint::black_box(value);
+    observed
+}
+fn c5_raw_discriminant_assert_and_box_guard() {
+    let source = ptr::addr_of!(RAW_DISCRIMINANT);
+    let observed = read_raw_discriminant(source);
+    let state = check_poll_boundary_depth();
+    assert!(observed > 0 || state == (0, false));
+    expect_clean();
+
+    let result = std::panic::catch_unwind(|| {
+        let _drop = DepthDrop;
+        let slice = [4_u64, 6];
+        std::hint::black_box(slice[std::hint::black_box(99)]);
+    });
+    assert!(result.is_err());
+    expect_clean();
+
+    let lock = MyMutex::new(13_u64);
+    let boxed = Box::new(lock.lock());
+    expect_live();
+    drop(boxed);
+    expect_clean();
+}
+
+fn c6_mutual_scc_six_node_guard() {
+    let lock = MyMutex::new(23_u64);
+    let guard = scc6_0(&lock, 5).expect("six-node SCC returned no guard");
+    expect_live();
+    drop(guard);
+    expect_clean();
+}
+
+fn c6_nonconverged_scc_eight_node_fail_closed() {
+    let lock = MyMutex::new(29_u64);
+    let guard = scc8_0(&lock, 0);
+    if deferred() { assert!(depth() > 0 || check_poll_boundary_depth().1); }
+    drop(guard);
+    clear_poison_if_set();
+    expect_clean();
+}
+
+fn r4_defer_state_pending_and_nested_balance() {
+    use std::sync::preempt::{clear_pending, is_pending, mark_pending};
+
+    clear_pending();
+    let outer = DeferGuard::new();
+    let inner = DeferGuard::new();
+    assert!(depth() >= 1);
+    mark_pending();
+    assert!(is_pending());
+    clear_pending();
+    assert!(!is_pending());
+    drop(inner);
+    assert!(depth() >= 1);
+    drop(outer);
+    clear_pending();
+    assert_eq!(depth(), 0);
+    assert!(!is_pending());
+    expect_clean();
+}
+
+#[inline(never)]
+fn safe_function_that_unwinds() {
+    let _drop = DepthDrop;
+    panic!("matrix safe-function unwind");
+}
+fn r5_mixed_safe_deferred_unwind_and_memcpy() {
+    let source = [2_u64, 3, 5, 7];
+    let mut destination = [0_u64; 4];
+    for _ in 0..4 {
+        destination.copy_from_slice(&source);
+        assert_eq!(depth(), 0);
+    }
+    assert_eq!(destination, source);
+    expect_clean();
+
+    let lock = MyMutex::new(31_u64);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = lock.lock();
+        safe_function_that_unwinds();
+    }));
+    assert!(result.is_err());
+    expect_clean();
+}
+
+fn poll_dyn(future: Pin<&mut dyn Future<Output = u64>>, cx: &mut Context<'_>) -> Poll<u64> {
+    future.poll(cx)
+}
+
+#[inline(never)]
+fn poll_future_inner<F: Future + ?Sized>(
+    future: Pin<&mut F>,
+    cx: &mut Context<'_>,
+) -> Poll<F::Output> {
+    future.poll(cx)
+}
+
+#[preempt_uninstrumented(trampoline)]
+#[inline(never)]
+fn poll_future_trampoline<F: Future + ?Sized>(
+    future: Pin<&mut F>,
+    cx: &mut Context<'_>,
+) -> Poll<F::Output> {
+    poll_future_inner(future, cx)
+}
+
+struct TrampolineTlsHandle(*const Cell<u64>);
+
+struct ReturnTlsFuture;
+impl Future for ReturnTlsFuture {
+    type Output = TrampolineTlsHandle;
+
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TrampolineTlsHandle> {
+        Poll::Ready(TrampolineTlsHandle(TLS_CELL.with(|cell| cell as *const Cell<u64>)))
+    }
+}
+
+fn r6_trampoline_poll_future_obligations() {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let lock = MyMutex::new(43_u64);
+    let mut fut = HoldingFuture { lock: &lock, guard: None, step: 0 };
+    assert!(matches!(poll_future_trampoline(Pin::new(&mut fut), &mut cx), Poll::Pending));
+    if deferred() { assert!(depth() > 0 || check_poll_boundary_depth().1); }
+    assert!(matches!(poll_future_trampoline(Pin::new(&mut fut), &mut cx), Poll::Ready(77)));
+    drop(fut);
+    clear_poison_if_set();
+    expect_clean();
+
+    let mut tls_fut = ReturnTlsFuture;
+    let out = poll_future_trampoline(Pin::new(&mut tls_fut), &mut cx);
+    expect_live();
+    let Poll::Ready(handle) = out else { unreachable!() };
+    let _ = std::hint::black_box(handle.0);
+    drop(handle);
+    expect_clean();
+}
+
+struct MatrixScopedExit<S, E: FnOnce(S)> {
+    state: Option<(S, E)>,
+}
+
+impl<S, E: FnOnce(S)> MatrixScopedExit<S, E> {
+    #[inline(never)]
+    fn finish(&mut self) {
+        if let Some((state, exit)) = self.state.take() {
+            exit(state);
+        }
+    }
+}
+
+impl<S, E: FnOnce(S)> Drop for MatrixScopedExit<S, E> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[inline(never)]
+fn invoke_scoped_preemptible<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+#[preempt_uninstrumented(trampoline)]
+#[inline(never)]
+fn run_scoped_trampoline<S, R>(
+    enter: impl FnOnce() -> S,
+    exit: impl FnOnce(S),
+    f: impl FnOnce() -> R,
+) -> R {
+    let state = enter();
+    let mut guard = MatrixScopedExit { state: Some((state, exit)) };
+    let output = invoke_scoped_preemptible(f);
+    guard.finish();
+    output
+}
+
+fn l1_trampoline_run_scoped_return_flow() {
+    let result = run_scoped_trampoline(
+        || TLS_CELL.with(|cell| cell as *const Cell<u64>),
+        |prev| { let _ = std::hint::black_box(prev); },
+        || 55_u64,
+    );
+    assert_eq!(depth(), 0);
+    assert_eq!(std::hint::black_box(result), 55);
+    expect_clean();
+
+    let mut leaked: *const Cell<u64> = ptr::null();
+    let _ = run_scoped_trampoline(
+        || {
+            leaked = TLS_CELL.with(|cell| cell as *const Cell<u64>);
+            0_u64
+        },
+        |_| {},
+        || 1_u64,
+    );
+    expect_live();
+    let _ = std::hint::black_box(leaked);
+    leaked = ptr::null();
+    let _ = std::hint::black_box(leaked);
+    expect_clean();
+}
+fn r6_cross_poll_future_holding_guard() {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let direct_lock = MyMutex::new(37_u64);
+    let mut direct = HoldingFuture { lock: &direct_lock, guard: None, step: 0 };
+    assert!(matches!(Pin::new(&mut direct).poll(&mut cx), Poll::Pending));
+    if deferred() { assert!(depth() > 0 || check_poll_boundary_depth().1); }
+    assert!(matches!(Pin::new(&mut direct).poll(&mut cx), Poll::Ready(77)));
+    drop(direct);
+    clear_poison_if_set();
+    expect_clean();
+
+    let dyn_lock = MyMutex::new(41_u64);
+    {
+        let mut erased_future = HoldingFuture { lock: &dyn_lock, guard: None, step: 0 };
+        let mut erased_pin = Pin::new(&mut erased_future);
+        assert!(matches!(poll_dyn(erased_pin.as_mut(), &mut cx), Poll::Pending));
+        if deferred() { assert!(depth() > 0 || check_poll_boundary_depth().1); }
+        assert!(matches!(poll_dyn(erased_pin.as_mut(), &mut cx), Poll::Ready(77)));
+    }
+    clear_poison_if_set();
+    expect_clean();
+}
+
+type Case = (&'static str, &'static str, &'static str, &'static str, fn());
+const CASES: &[Case] = &[
+    ("baseline", "Phase-A", "INV-M1", "tls-alias-and-escape-shapes", m1_tls_aliasing),
+    ("baseline", "Phase-A", "INV-M2", "tls-indexed-pools-and-plain-localkey", m2_tls_indexed_pool_baseline),
+    ("target", "Phase-C", "INV-M2", "task-private-refcell-borrow", m2_task_private_refcell_borrow),
+    ("target", "Phase-C", "INV-M2", "task-private-refcell-borrow-mut", m2_task_private_refcell_borrow_mut),
+    ("target", "Phase-C", "INV-M2", "task-private-ref-map-split", m2_task_private_map_split),
+    ("target", "Phase-C", "INV-M2", "task-private-ref-leak", m2_task_private_ref_leak),
+    ("target", "Phase-C", "INV-M2", "inlined-tls-indexed-cell-pool", m2_inlined_tls_indexed_cell_pool),
+    ("baseline", "Phase-A", "INV-M3", "stack-slice-raw-compute", m3_stack_slice_raw_loop),
+    ("baseline", "Phase-A", "INV-M3", "null-page-sentinel", m3_null_sentinel),
+    ("baseline", "Phase-A", "INV-M3", "arbitrary-int-pointer-deref-defers", m3_unknown_raw_deref_defers),
+    ("baseline", "Phase-A", "INV-M3", "static-mut-and-owned-send", m3_static_mut_and_owned_send),
+    ("baseline", "Phase-A", "INV-M3", "tls-evil-send-pointer", m3_evil_send_tls_pointer),
+    ("baseline", "Phase-A", "INV-S1", "std-mutex-and-rwlock", s1_std_mutex_rwlock),
+    ("baseline", "Phase-A", "INV-S1", "custom-lock-return-container-shapes", s1_custom_direct_option_result_struct_tuple),
+    ("baseline", "Phase-A", "INV-S1", "option-none-and-partial-drop", s1_option_none_and_partial_drop),
+    ("baseline", "Phase-A", "INV-S2", "boxed-locks-map-and-outparams", s1_collections_and_outparams),
+    ("baseline", "Phase-A", "INV-S2", "closure-inline-nested-and-recursive", s1_closure_inline_nested_scc),
+    ("baseline", "Phase-A", "INV-S2", "custom-rwlock-shapes", s2_custom_rwlock_shapes),
+    ("baseline", "Phase-A", "INV-S3", "threadid-critical-section", s3_thread_id_critical_section),
+    ("baseline", "Phase-A", "INV-S4", "arc-refcounts-and-internal-lock-drop", s4_refcounts_and_internal_drop),
+    ("baseline", "Phase-A", "INV-C1", "early-return-and-unwind-cleanup", c1_early_return_and_unwind),
+    ("baseline", "Phase-A", "INV-C1", "forgotten-guard-poison", c1_forget_guard_and_tls_pointer_poison),
+    ("baseline", "Phase-A", "INV-C1", "forgotten-tls-pointer-poison", c1_forget_tls_pointer_poison),
+    ("baseline", "Phase-A", "INV-C1", "manuallydrop-and-address-poison", c1_manuallydrop_guard_and_addr_poison),
+    ("baseline", "Phase-A", "INV-C1", "tls-pointer-address-poison", c1_tls_pointer_addr_poison),
+    ("baseline", "Phase-A", "INV-C2", "cold-poison-hot-lock-and-tls", c1_cold_poison_hot_paths_orthogonal),
+    ("baseline", "Phase-A", "INV-C3", "dyn-vtable-and-fn-pointer", c2_dyn_and_function_pointer),
+    ("baseline", "Phase-A", "INV-C3", "indirect-return-and-args-obligations", c2_return_and_args_obligations),
+    ("baseline", "Phase-A", "INV-C4", "trampoline-return-args-poison", c3_trampoline_propagation),
+    ("baseline", "Phase-A", "INV-C4", "ffi-and-callbackbox-deferral", c4_ffi_callback_deferral),
+    ("target", "Phase-B", "INV-C5", "copy-nonoverlapping-tls-and-private", c5_copy_nonoverlapping_tls_and_private),
+    ("baseline", "Phase-A", "INV-C5", "raw-discriminant-assert-and-box-guard", c5_raw_discriminant_assert_and_box_guard),
+    ("baseline", "Phase-A", "INV-C6", "mutual-scc-6node-guard", c6_mutual_scc_six_node_guard),
+    ("target", "Phase-B", "INV-C6", "nonconverged-scc-8node-fail-closed", c6_nonconverged_scc_eight_node_fail_closed),
+    ("baseline", "Phase-A", "INV-R4", "defer-state-pending-and-nested-balance", r4_defer_state_pending_and_nested_balance),
+    ("baseline", "Phase-A", "INV-R5", "mixed-safe-deferred-unwind-and-memcpy", r5_mixed_safe_deferred_unwind_and_memcpy),
+    ("target", "Phase-B", "INV-R6", "cross-poll-future-holding-guard", r6_cross_poll_future_holding_guard),
+    ("baseline", "Phase-B", "INV-R6", "trampoline-poll-future-obligations", r6_trampoline_poll_future_obligations),
+    ("baseline", "Phase-C", "INV-L1", "trampoline-run-scoped-return-flow", l1_trampoline_run_scoped_return_flow),
+];
+
+fn main() {
+    let strict = std::env::args().any(|arg| arg == "--strict-targets");
+    let mut baseline_failures = 0usize;
+    let mut target_failures = 0usize;
+    for &(tier, phase, inv_id, case_id, test) in CASES {
+        let outcome = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+            let detail = match result {
+                Ok(()) => None,
+                Err(payload) => Some(if let Some(s) = payload.downcast_ref::<String>() { s.clone() } else if let Some(s) = payload.downcast_ref::<&str>() { (*s).to_owned() } else { "non-string panic".to_owned() }),
+            };
+            if check_poll_boundary_depth().1 { let _ = clear_poison(); }
+            detail
+        }).join();
+        let detail = match outcome {
+            Ok(None) => "ok".to_owned(),
+            Ok(Some(detail)) => detail.replace('\t', " ").replace('\n', " "),
+            Err(_) => "case-thread-panicked".to_owned(),
+        };
+        let status = if detail == "ok" { "PASS" } else { "FAIL" };
+        if status == "FAIL" { if tier == "baseline" { baseline_failures += 1; } else { target_failures += 1; } }
+        println!("MATRIX_CASE\t{}\t{}\t{}\t{}\t{}\t{}", tier, phase, inv_id, case_id, status, detail);
+    }
+    if baseline_failures != 0 || (strict && target_failures != 0) { std::process::exit(1); }
+}
