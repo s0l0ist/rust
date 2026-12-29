@@ -89,8 +89,8 @@ fn run_runtime_cell(mode: &str, opt: &str) -> usize {
         count += 1;
     }
     assert!(
-        count >= 39,
-        "expected at least 39 runtime cases for {mode}-O{opt}, saw {count}"
+        count >= 41,
+        "expected at least 41 runtime cases for {mode}-O{opt}, saw {count}"
     );
     count
 }
@@ -239,7 +239,7 @@ fn main() {
             total_runtime += run_runtime_cell(mode, opt);
         }
     }
-    assert!(total_runtime >= 312, "unexpected runtime check count: {total_runtime}");
+    assert!(total_runtime >= 328, "unexpected runtime check count: {total_runtime}");
 
     for mode in ["hybrid", "async"] {
         check_codegen_cell(mode);

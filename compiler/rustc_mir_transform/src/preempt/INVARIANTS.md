@@ -12,7 +12,7 @@ The verifier status below describes the inspected post-optimization MIR verifier
 
 The specification derives its coverage from four axes. The shared OS, hardware, and memory state space includes per-thread state, task switching, memory aliases, machine registers, signals, and platform unwind state. Closed syntactic induction over every variant in compiler/rustc_middle/src/mir/syntax.rs makes each supported MIR construct receive an explicit analysis treatment. Compiler pipeline stage transitions track how obligations move through MIR analysis, lowering, optimization, LLVM verification, object metadata, and runtime admission. Safety and liveness duality requires each safety restriction to retain a useful path to preemption, with the paired progress invariants stating where execution must remain preemptible.
 
-Two structural defenses address drift that static review cannot decide completely. Phase B requires exhaustive analysis matches over StatementKind, Rvalue, TerminatorKind, CastKind, NonDivergingIntrinsic, and UnwindAction with zero catch-all wildcard arms. Phase C and Phase D require fail-closed post-optimization LLVM verification together with live SIGURG testing of the runtime safepoint protocol.
+Two structural defenses address drift that static review cannot decide completely. Analysis matches over StatementKind, Rvalue, TerminatorKind, CastKind, NonDivergingIntrinsic, UnwindAction, and ProjectionElem must remain exhaustive with zero silent omissions. Post-optimization LLVM verification together with live SIGURG testing enforces the runtime safepoint protocol fail-closed.
 
 ## Domain 1 — Memory Model, Aliasing, and Task-vs-Thread Isolation
 
@@ -69,6 +69,8 @@ Two structural defenses address drift that static review cannot decide completel
 ### INV-S1 — Paired synchronization critical sections
 
 **Formal statement.** If an acquire operation participates in a synchronization protocol protecting mutable state, execution from the successful Acquire, AcqRel, or SeqCst transition through its matching Release, AcqRel, or SeqCst transition remains deferred on every feasible CFG path. The relation is target-sensitive and supports nested sibling locks, four-field SyncTarget chains, and release by Drop. Failed CAS paths, retry loops, and disjoint critical sections receive only the deferral required by their own protocol.
+
+Liveness dual with INV-L1. Pairing a synchronization acquire with a Drop release applies strictly to newly constructed or owned guard locals promoted after the acquire, never to Drop of a pre-existing handle passed by `&self` (such as a channel `Sender` or `Semaphore`). Repeated calls to the same non-atomic mixed acquire-and-release method do not form a critical-section pair, and raw acquire-to-release regions do not bridge across sibling coroutine fields (`ProjectionElem::Downcast` / exact coroutine root) or across `TerminatorKind::Yield` boundaries (guards held across `.await` are enforced by INV-R6).
 
 **Hazard prevented.** A sibling task can run on the same worker thread between acquisition and release. It may self-deadlock, observe partially updated state, or corrupt a thread-identity keyed ownership protocol.
 
@@ -300,6 +302,8 @@ Runtime poll trampolines annotated #[preempt_uninstrumented(trampoline)] (such a
 
 Scoped TLS trampolines (such as preempt::tls::run_scoped) keep user output R free of false RETURNS_TLS_ORIGIN / RETURNS_GUARD taint when an internal enter callback returns a saved TLS pointer consumed by exit.
 
+Channel and semaphore loops in both plain functions and lowered `async` coroutines keep pure CPU work between non-guard-returning `&self` calls (such as `Sender::try_send` and `Receiver::recv().await`) at depth zero even when the handles implement `Drop` with release atomics.
+
 **Hazard prevented.** Conservative propagation can turn every loop into an uninterruptible region and make the safety design vacuous for CPU-bound tasks. Blanket treatment of unsafe memory access or Arc drop can also suppress useful preemption when the data is task-private and the drop has no lock-release obligation.
 
 **Enforcement layers.** MIR provenance distinguishes task-private memory and standard Arc operations from TLS, unknown raw pointers, and lock guards. Lowering emits no per-iteration deferral for proven-private loops. The post-optimization LLVM classifier admits verified loop instructions and runtime PC filtering can suspend them.
@@ -334,9 +338,9 @@ Stream and Future vtables that invoke a run_scoped trampoline whose internal ent
 
 **Tradeoff and boundary.** The slow path adds work when a signal arrived during deferral. The runtime makes no bounded-latency claim for a section that never reaches its outer exit.
 
-## Exhaustive 59-Variant MIR Syntax Coverage Table
+## Exhaustive 70-Variant MIR Syntax Coverage Table
 
-The table enumerates every variant in the six MIR syntax enums read from compiler/rustc_middle/src/mir/syntax.rs. “Propagate” means the analysis must carry control-flow, provenance, obligation, call, or unwind facts for that construct. “Hazardous” means the construct can introduce effects that require a deferral, poison, or explicit boundary decision. “Proven no-op” means the construct has no runtime effect relevant to preemption after its documented analysis role has been applied.
+The table enumerates every variant in the seven MIR syntax enums read from compiler/rustc_middle/src/mir/syntax.rs. “Propagate” means the analysis must carry control-flow, provenance, obligation, call, or unwind facts for that construct. “Hazardous” means the construct can introduce effects that require a deferral, poison, or explicit boundary decision. “Proven no-op” means the construct has no runtime effect relevant to preemption after its documented analysis role has been applied.
 
 ### StatementKind — 13 variants
 
@@ -427,6 +431,22 @@ The table enumerates every variant in the six MIR syntax enums read from compile
 | Terminate | INV-C1, INV-C5 | Treat unwind as a terminal process action and preserve the terminate reason. |
 | Cleanup | INV-C1, INV-C5 | Propagate obligations through the cleanup block and exclude its instructions from poll admission. |
 
+### ProjectionElem — 11 variants
+
+| Variant | Invariant ID(s) | Required treatment |
+| --- | --- | --- |
+| Deref | INV-M1, INV-M3, INV-C5 | Hazardous dereference of pointer/reference provenance; propagates base sync target without collapsing distinct fields. |
+| Field | INV-S1, INV-S2, INV-C5 | Propagate per-field guard masks and append `SyncTargetStep::Field` to preserve sibling lock and coroutine field isolation. |
+| Index | INV-M2, INV-C5 | Propagate container origin and taint `!Sync` shared references indexed by TLS-derived keys (`tls_value_locals`). |
+| ConstantIndex | INV-M1, INV-M3, INV-C5 | Propagate container origin and guard obligations across constant slice/array pattern indexing. |
+| Subslice | INV-M1, INV-M3, INV-C5 | Propagate container origin and guard obligations across slice pattern subslice projections. |
+| Downcast | INV-S1, INV-L1, INV-C5 | Append `SyncTargetStep::Variant` so enum and lowered `async` coroutine state variants remain isolated under `SyncTarget`. |
+| OpaqueCast | INV-C5 | Proven no-op projection preserving base provenance and sync targets. |
+| UnwrapUnsafeBinder | INV-M3, INV-C5 | Propagate base provenance, guard ownership, and sync targets out of the unsafe binder. |
+| PhantomDeref | INV-C5 | Proven no-op borrow-check projection preserving base provenance and sync targets. |
+| Wrap | INV-C5 | Propagate base provenance and guard obligations across place wrappers. |
+| View | INV-C5 | Propagate base provenance and guard obligations across view-type field subsets. |
+
 Phase B treats any arm that lacks an explicit row-level rule as a verifier failure. New variants require a table row, a concrete transfer or no-op justification, and a focused analysis assertion before the analysis match can be updated.
 
 ## Existing Test Coverage and Gap Map
@@ -439,7 +459,8 @@ The table maps concrete existing tests to the invariants they exercise. Coverage
 | SCC summary fixed points and fail-closed fallback | `torture/compiler_invariants.rs`, [no_false_indirect_poison.rs](../../../../tests/ui/preempt/no_false_indirect_poison.rs), [rmake.rs](../../../../tests/run-make/preempt-mir-verify/rmake.rs) | INV-C6 | Existing fixtures exercise summary composition. Phase B adds transfer monotonicity, member-order independence, forced non-convergence coverage, and checks RequiresCallerDeferral plus CALLER_MUST_POISON on every SCC member. The current solver fallback omits CALLER_MUST_POISON. |
 | Signal ordering, pending delivery, and outer-exit yield | `torture/task_domain_invariants.rs`, [task_domain_hard_poll.rs](../../../../tests/ui/preempt/task_domain_hard_poll.rs), [emit_causes_runtime.rs](../../../../tests/ui/preempt/emit_causes_runtime.rs) | INV-R4, INV-L3 | Existing fixtures cover task-domain restoration and hard-poll behavior. Phase C verifies field ownership, fences, marker placement, the post-depth-zero pending load, and the slow-path branch. Phase D adds live SIGURG interruption tests through enter, deferred execution, and outer exit. |
 | Implicit OS state, synthesized calls, stack probes, and unwind metadata | [async_safepoints_elf.rs](../../../../tests/codegen-llvm/preempt/async_safepoints_elf.rs), [task_domain_hard_poll.rs](../../../../tests/ui/preempt/task_domain_hard_poll.rs), [naked_fn_deferral.rs](../../../../tests/ui/preempt/naked_fn_deferral.rs) | INV-R5 | Existing tests cover selected safepoint and assembly boundaries. Phase C checks error-state save and restore, implicit libcalls, eager signal-handler binding, alternate signal stacks, and trampoline CFI. Phase D covers target-specific loader, stack-probe, and catch_unwind behavior. |
-| Combinatorial 25-invariant matrix | [rmake.rs](../../../../tests/run-make/preempt-invariant-matrix/rmake.rs), [matrix_runtime.rs](../../../../tests/run-make/preempt-invariant-matrix/matrix_runtime.rs), [matrix_codegen.rs](../../../../tests/run-make/preempt-invariant-matrix/matrix_codegen.rs) | INV-M1..M4, INV-S1..S4, INV-C1..C6, INV-R1..R2, INV-R4..R6, INV-L1..L3 | Tracked run-make matrix running 39 runtime cases across `(hybrid, async, sync, off) x (O0, O2)` (312 checks) plus 24 optimized LLVM IR, section, loop-outlining, and vtable-shim checks in `(hybrid, async) x O2`. |
+| Combinatorial 25-invariant matrix | [rmake.rs](../../../../tests/run-make/preempt-invariant-matrix/rmake.rs), [matrix_runtime.rs](../../../../tests/run-make/preempt-invariant-matrix/matrix_runtime.rs), [matrix_codegen.rs](../../../../tests/run-make/preempt-invariant-matrix/matrix_codegen.rs) | INV-M1..M4, INV-S1..S4, INV-C1..C6, INV-R1..R2, INV-R4..R6, INV-L1..L3 | Tracked run-make matrix running 41 runtime cases across `(hybrid, async, sync, off) x (O0, O2)` (328 checks, including lowered `async` coroutine and plain channel-loop liveness) plus optimized LLVM IR, `.o` section/symbol, loop-outlining, and vtable-shim checks in `(hybrid, async) x O2`. |
+| Pure compute loops, channel-handle liveness, and coroutine isolation | [async_channel_loop_preemptible.rs](../../../../tests/ui/preempt/async_channel_loop_preemptible.rs), [hot_kernel_zero_defer.rs](../../../../tests/codegen-llvm/preempt/hot_kernel_zero_defer.rs), [arrow_priv_loop.rs](../../../../tests/ui/preempt/arrow_priv_loop.rs), [generic_mono.rs](../../../../tests/ui/preempt/generic_mono.rs), [mono_refinement.rs](../../../../tests/codegen-llvm/preempt/mono_refinement.rs) | INV-S1, INV-L1 | Verifies depth-zero execution for pure compute loops, `std::sync::mpsc` loops, and lowered `async move` channel loops with `Drop` handles while preserving deferral for MIR-inlined RAII lock guards inside coroutines. |
 | Cross-poll Future obligations, trampoline callback flow, and vtable poison precision | [trampoline_future_and_scoped_return.rs](../../../../tests/ui/preempt/trampoline_future_and_scoped_return.rs), [cold_branch_poison_and_boundary_args.rs](../../../../tests/ui/preempt/cold_branch_poison_and_boundary_args.rs), [generic_mono.rs](../../../../tests/ui/preempt/generic_mono.rs), [callee_indirect_wrapping.rs](../../../../tests/ui/preempt/callee_indirect_wrapping.rs), [no_false_indirect_poison.rs](../../../../tests/ui/preempt/no_false_indirect_poison.rs), [task_domain_hard_poll.rs](../../../../tests/ui/preempt/task_domain_hard_poll.rs) | INV-C3, INV-C4, INV-R6, INV-L1, INV-L2 | Covers `Pin<&mut Self>` cross-poll lock guards (direct, `dyn Future`, and concrete `poll_future` trampolines), `run_scoped` return-flow filtering, `enter` upvar escapes, and zero false vtable poison shims on `DirtyStream` and `ScopedStream`. |
 | Pure compute loops and non-vacuous preemption | [hot_kernel_zero_defer.rs](../../../../tests/codegen-llvm/preempt/hot_kernel_zero_defer.rs), [arrow_priv_loop.rs](../../../../tests/ui/preempt/arrow_priv_loop.rs), [generic_mono.rs](../../../../tests/ui/preempt/generic_mono.rs), [mono_refinement.rs](../../../../tests/codegen-llvm/preempt/mono_refinement.rs) | INV-L1 | Existing fixtures cover selected hot, private, and generic loops. Phase B adds depth-zero cases for unsafe slice and SIMD loops and Arc drop. Phase C verifies optimized loop bodies contain no hidden opaque effects or per-iteration deferral calls. Phase D interrupts each eligible loop with live SIGURG. |
 | TLS roots, derived handles, indexed slots, and task-private cells | [tls_escape_deferral.rs](../../../../tests/ui/preempt/tls_escape_deferral.rs), [tls_indexed_refcell_and_cell.rs](../../../../tests/ui/preempt/tls_indexed_refcell_and_cell.rs), [scalar_atomic_and_tls_thread_id.rs](../../../../tests/ui/preempt/scalar_atomic_and_tls_thread_id.rs), [root_driven_provenance.rs](../../../../tests/ui/preempt/root_driven_provenance.rs), `torture/compiler_invariants.rs` | INV-M1, INV-M2, INV-M4, INV-S3 | Existing cases cover local versus TLS depth, escaped TLS pointers, returned Rc, copied TLS scalars, and outlined plus inlined pool indexing. Phase B closes general aggregate, closure, raw-pointer, and ThreadId key provenance assertions. Phase C validates runtime same-thread suspension. |

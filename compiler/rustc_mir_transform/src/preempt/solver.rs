@@ -1042,6 +1042,7 @@ fn strip_refcount_drop_release<'tcx>(
             .contains(PreemptTyProps::IS_REFCOUNT_WRAPPER)
     {
         summary.flags.remove(SummaryFlags::HAS_UNACQUIRED_RELEASE);
+        summary.flags.remove(SummaryFlags::HAS_UNRELEASED_ACQUIRE);
     }
     summary
 }

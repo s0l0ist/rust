@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rustc_abi::FieldIdx;
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_hir::def_id::DefId;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::preempt::PreemptTyProps;
@@ -15,15 +15,28 @@ pub(crate) enum SyncTargetBase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SyncTargetStep {
+    Field(FieldIdx),
+    Variant(VariantIdx),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SyncTarget {
     pub(crate) base: SyncTargetBase,
-    pub(crate) fields: [Option<FieldIdx>; 4],
-    pub(crate) field_len: u8,
+    pub(crate) steps: [Option<SyncTargetStep>; 4],
+    pub(crate) step_len: u8,
+    /// When true (for lowered `ty::Coroutine` state roots), a root-only target
+    /// (`step_len == 0`) does not prefix-match projected sibling locals.
+    pub(crate) exact_root: bool,
 }
 
 impl SyncTarget {
     pub(crate) const fn new(base: SyncTargetBase) -> Self {
-        Self { base, fields: [None; 4], field_len: 0 }
+        Self { base, steps: [None; 4], step_len: 0, exact_root: false }
+    }
+
+    pub(crate) const fn new_exact_root(base: SyncTargetBase) -> Self {
+        Self { base, steps: [None; 4], step_len: 0, exact_root: true }
     }
 
     #[cfg(test)]
@@ -32,11 +45,25 @@ impl SyncTarget {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_variant(mut self, variant: VariantIdx) -> Self {
+        self.push_variant(variant);
+        self
+    }
+
     pub(crate) fn push_field(&mut self, field: FieldIdx) {
-        let idx = self.field_len as usize;
-        if idx < self.fields.len() {
-            self.fields[idx] = Some(field);
-            self.field_len += 1;
+        let idx = self.step_len as usize;
+        if idx < self.steps.len() {
+            self.steps[idx] = Some(SyncTargetStep::Field(field));
+            self.step_len += 1;
+        }
+    }
+
+    pub(crate) fn push_variant(&mut self, variant: VariantIdx) {
+        let idx = self.step_len as usize;
+        if idx < self.steps.len() {
+            self.steps[idx] = Some(SyncTargetStep::Variant(variant));
+            self.step_len += 1;
         }
     }
 
@@ -44,8 +71,11 @@ impl SyncTarget {
         if self.base != other.base {
             return false;
         }
-        let shared = self.field_len.min(other.field_len) as usize;
-        (0..shared).all(|idx| self.fields[idx] == other.fields[idx])
+        if (self.exact_root || other.exact_root) && (self.step_len == 0) != (other.step_len == 0) {
+            return false;
+        }
+        let shared = self.step_len.min(other.step_len) as usize;
+        (0..shared).all(|idx| self.steps[idx] == other.steps[idx])
     }
 }
 
@@ -241,7 +271,16 @@ pub(crate) fn compute_sync_critical_section(
     let succs: Vec<Vec<_>> = body
         .basic_blocks
         .iter()
-        .map(|block| block.terminator.successors().collect())
+        .map(|block| {
+            // Do not bridge raw acquire-to-release critical sections across
+            // coroutine `.await` (`Yield`) boundaries; guards retained across
+            // `Poll::Pending` are tracked directly by `guard_owned` (`INV-R6`).
+            if matches!(block.terminator.kind, TerminatorKind::Yield { .. }) {
+                Vec::new()
+            } else {
+                block.terminator.successors().collect()
+            }
+        })
         .collect();
     compute_sync_region_over_edges(
         body.basic_blocks.len(),
@@ -276,6 +315,9 @@ pub(crate) fn acquire_reaches_without_release(
             return true;
         }
         if block != acq_bb && blocking_releases.contains(block) {
+            continue;
+        }
+        if matches!(body.basic_blocks[block].terminator.kind, TerminatorKind::Yield { .. }) {
             continue;
         }
         for successor in body.basic_blocks[block].terminator.successors() {
@@ -511,6 +553,23 @@ mod tests {
         assert!(!nested_a.matches(nested_b));
         assert!(inner.matches(nested_a));
         assert!(root.matches(nested_a));
+    }
+
+    #[test]
+    fn sync_target_variant_and_exact_root_isolate_coroutine_fields() {
+        let root = SyncTarget::new_exact_root(SyncTargetBase::Arg(0));
+        let tx = root.with_variant(VariantIdx::from_u32(3)).with_field(FieldIdx::from_u32(0));
+        let rx = root.with_variant(VariantIdx::from_u32(3)).with_field(FieldIdx::from_u32(1));
+        let other_variant_field0 =
+            root.with_variant(VariantIdx::from_u32(4)).with_field(FieldIdx::from_u32(0));
+        let tx_inner = tx.with_field(FieldIdx::from_u32(0));
+
+        assert!(!root.matches(tx));
+        assert!(!tx.matches(root));
+        assert!(!tx.matches(rx));
+        assert!(!tx.matches(other_variant_field0));
+        assert!(tx.matches(tx_inner));
+        assert!(tx_inner.matches(tx));
     }
 
     #[test]

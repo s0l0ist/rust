@@ -1093,6 +1093,24 @@ impl SyncTargetSet {
     }
 }
 
+fn apply_place_sync_projections(target: &mut SyncTarget, place: Place<'_>) {
+    for elem in place.projection.iter() {
+        match elem {
+            ProjectionElem::Field(field, _) => target.push_field(field),
+            ProjectionElem::Downcast(_, variant) => target.push_variant(variant),
+            ProjectionElem::Deref
+            | ProjectionElem::Index(_)
+            | ProjectionElem::ConstantIndex { .. }
+            | ProjectionElem::Subslice { .. }
+            | ProjectionElem::OpaqueCast(_)
+            | ProjectionElem::UnwrapUnsafeBinder(_)
+            | ProjectionElem::PhantomDeref
+            | ProjectionElem::Wrap(_)
+            | ProjectionElem::View(_) => {}
+        }
+    }
+}
+
 pub(crate) fn place_sync_targets(
     local_targets: &IndexVec<Local, SyncTargetSet>,
     place: Place<'_>,
@@ -1103,20 +1121,12 @@ pub(crate) fn place_sync_targets(
     if !existing.is_empty() {
         for target in existing.iter() {
             let mut target = target;
-            for elem in place.projection.iter() {
-                if let ProjectionElem::Field(field, _) = elem {
-                    target.push_field(field);
-                }
-            }
+            apply_place_sync_projections(&mut target, place);
             out.insert(target);
         }
     } else if treat_local_as_base {
         let mut target = SyncTarget::new(SyncTargetBase::Local(place.local));
-        for elem in place.projection.iter() {
-            if let ProjectionElem::Field(field, _) = elem {
-                target.push_field(field);
-            }
-        }
+        apply_place_sync_projections(&mut target, place);
         out.insert(target);
     }
     out

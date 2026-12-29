@@ -862,6 +862,8 @@ const CASES: &[Case] = &[
     ("target", "Phase-B", "INV-R6", "cross-poll-future-holding-guard", r6_cross_poll_future_holding_guard),
     ("baseline", "Phase-B", "INV-R6", "trampoline-poll-future-obligations", r6_trampoline_poll_future_obligations),
     ("baseline", "Phase-C", "INV-L1", "trampoline-run-scoped-return-flow", l1_trampoline_run_scoped_return_flow),
+    ("baseline", "Phase-C", "INV-L1", "channel-drop-handle-loop-preemptible", l1_channel_drop_handle_loop_stays_preemptible),
+    ("baseline", "Phase-C", "INV-L1", "async-coroutine-mpsc-loop-preemptible", l1_async_coroutine_mpsc_loop_stays_preemptible),
 ];
 
 fn main() {
@@ -888,4 +890,161 @@ fn main() {
         println!("MATRIX_CASE\t{}\t{}\t{}\t{}\t{}\t{}", tier, phase, inv_id, case_id, status, detail);
     }
     if baseline_failures != 0 || (strict && target_failures != 0) { std::process::exit(1); }
+}
+struct SimChannelState {
+    permits: AtomicUsize,
+    senders: AtomicUsize,
+    value: AtomicUsize,
+}
+
+struct SimSender(Arc<SimChannelState>);
+struct SimReceiver(Arc<SimChannelState>);
+
+impl SimSender {
+    #[inline(never)]
+    fn try_acquire_permit(&self) -> Result<(), ()> {
+        let mut cur = self.0.permits.load(Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                return Err(());
+            }
+            match self.0.permits.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn try_send(&self, val: u64) -> Result<(), u64> {
+        if self.try_acquire_permit().is_err() {
+            return Err(val);
+        }
+        self.0.value.store(val as usize, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl Drop for SimSender {
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.0.senders.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl SimReceiver {
+    #[inline(never)]
+    fn try_recv(&mut self) -> Option<u64> {
+        let v = self.0.value.swap(0, Ordering::AcqRel);
+        if v == 0 {
+            None
+        } else {
+            self.0.permits.fetch_add(1, Ordering::Release);
+            Some(v as u64)
+        }
+    }
+
+    fn recv(&mut self) -> SimRecvFuture<'_> {
+        SimRecvFuture { rx: self }
+    }
+}
+
+impl Drop for SimReceiver {
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.0.permits.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct SimRecvFuture<'a> {
+    rx: &'a mut SimReceiver,
+}
+
+impl Future for SimRecvFuture<'_> {
+    type Output = Option<u64>;
+
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<u64>> {
+        let this = self.get_mut();
+        match this.rx.try_recv() {
+            Some(v) => Poll::Ready(Some(v)),
+            None => Poll::Pending,
+        }
+    }
+}
+
+fn sim_channel(capacity: usize) -> (SimSender, SimReceiver) {
+    let state = Arc::new(SimChannelState {
+        permits: AtomicUsize::new(capacity),
+        senders: AtomicUsize::new(1),
+        value: AtomicUsize::new(0),
+    });
+    (SimSender(Arc::clone(&state)), SimReceiver(state))
+}
+
+#[inline(never)]
+fn sim_compute_cpu_work(iters: u64, mut acc: u64) -> (u64, usize) {
+    let observed = depth();
+    for i in 0..iters {
+        acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(i | 1);
+    }
+    (acc, observed)
+}
+
+#[inline(never)]
+fn run_plain_channel_loop() -> (u64, usize) {
+    let (tx, mut rx) = sim_channel(2);
+    let _ = tx.try_send(1);
+    let mut acc = 1_u64;
+    let mut max_depth = 0_usize;
+    for _ in 0..8 {
+        if let Some(v) = rx.try_recv() {
+            let _ = tx.try_send(v.wrapping_add(1));
+            let (next, d) = sim_compute_cpu_work(64, acc ^ v);
+            acc = next;
+            max_depth = max_depth.max(d);
+        }
+    }
+    (acc, max_depth)
+}
+
+fn l1_channel_drop_handle_loop_stays_preemptible() {
+    let (acc, max_depth) = run_plain_channel_loop();
+    let _ = std::hint::black_box(acc);
+    assert_eq!(max_depth, 0, "plain channel loop must stay at depth 0 during CPU work");
+    expect_clean();
+}
+
+fn l1_async_coroutine_mpsc_loop_stays_preemptible() {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(async move {
+        let (tx, mut rx) = sim_channel(2);
+        let _ = tx.try_send(1);
+        let mut acc = 1_u64;
+        let mut max_depth = 0_usize;
+        for _ in 0..8 {
+            if let Some(v) = rx.recv().await {
+                let _ = tx.try_send(v.wrapping_add(1));
+                let (next, d) = sim_compute_cpu_work(64, acc ^ v);
+                acc = next;
+                max_depth = max_depth.max(d);
+            }
+        }
+        (acc, max_depth)
+    });
+    let Poll::Ready((acc, max_depth)) = fut.as_mut().poll(&mut cx) else {
+        panic!("expected simulated async channel coroutine to complete");
+    };
+    let _ = std::hint::black_box(acc);
+    assert_eq!(
+        max_depth, 0,
+        "async coroutine channel loop must stay at depth 0 during CPU work"
+    );
+    expect_clean();
 }

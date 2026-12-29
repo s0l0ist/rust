@@ -78,6 +78,22 @@ pub(super) fn record_locally_acquired_guard(
     }
 }
 
+fn ty_is_coroutine_state_root<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
+    loop {
+        ty = ty.peel_refs();
+        match ty.kind() {
+            ty::Coroutine(..) => return true,
+            ty::Adt(adt, args) if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::Pin) => {
+                let Some(inner) = args.types().next() else {
+                    return false;
+                };
+                ty = inner;
+            }
+            _ => return false,
+        }
+    }
+}
+
 pub(super) fn analyze_sync_targets_and_guards<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
@@ -97,7 +113,13 @@ pub(super) fn analyze_sync_targets_and_guards<'tcx>(
     }
     for (idx, local) in body.args_iter().enumerate() {
         if idx < 64 {
-            local_targets[local].insert(SyncTarget::new(SyncTargetBase::Arg(idx as u8)));
+            let base = SyncTargetBase::Arg(idx as u8);
+            let target = if ty_is_coroutine_state_root(tcx, body.local_decls[local].ty) {
+                SyncTarget::new_exact_root(base)
+            } else {
+                SyncTarget::new(base)
+            };
+            local_targets[local].insert(target);
         }
     }
 
@@ -196,8 +218,6 @@ pub(super) fn analyze_sync_targets_and_guards<'tcx>(
             acq_entries.push((acq_bb, targets));
         }
     }
-    let mut rel_blocks = analysis.call_sync_release_blocks.clone();
-    rel_blocks.union(&analysis.drop_sync_release_blocks);
     let mut rel_targets = IndexVec::from_elem_n(SyncTargetSet::default(), body.basic_blocks.len());
     for rel_bb in analysis.call_sync_release_blocks.iter() {
         rel_targets[rel_bb] = block_targets(rel_bb);
@@ -224,14 +244,35 @@ pub(super) fn analyze_sync_targets_and_guards<'tcx>(
     if analysis.sync_acquire_blocks.is_empty() {
         return Vec::new();
     }
+    let call_def_info = |bb: BasicBlock| -> Option<(rustc_hir::def_id::DefId, bool)> {
+        let TerminatorKind::Call { func, args, .. } = &body.basic_blocks[bb].terminator.kind else {
+            return None;
+        };
+        let ty::FnDef(did, _) = func.ty(&body.local_decls, tcx).kind() else {
+            return None;
+        };
+        let is_atomic = call_atomic_ordering_flags(tcx, body, did, args).is_some();
+        Some((did, is_atomic))
+    };
     let empty_blocks = DenseBitSet::new_empty(body.basic_blocks.len());
     let mut paired = Vec::new();
     for &(acq_bb, acq_targets) in &acq_entries {
-        for rel_bb in rel_blocks.iter() {
-            if rel_bb != acq_bb
-                && acq_targets.matches_any(&rel_targets[rel_bb])
-                && acquire_reaches_without_release(body, acq_bb, rel_bb, &empty_blocks)
-            {
+        let acq_info = call_def_info(acq_bb);
+        let acq_also_releases = analysis.sync_release_blocks.contains(acq_bb);
+        for rel_bb in analysis.call_sync_release_blocks.iter() {
+            if rel_bb == acq_bb || !acq_targets.matches_any(&rel_targets[rel_bb]) {
+                continue;
+            }
+            let rel_info = call_def_info(rel_bb);
+            if let (Some((acq_did, false)), Some((rel_did, false))) = (acq_info, rel_info) {
+                if acq_did == rel_did {
+                    continue;
+                }
+                if acq_also_releases && analysis.sync_acquire_blocks.contains(rel_bb) {
+                    continue;
+                }
+            }
+            if acquire_reaches_without_release(body, acq_bb, rel_bb, &empty_blocks) {
                 paired.push((acq_bb, rel_bb));
             }
         }
@@ -300,6 +341,28 @@ pub(super) fn analyze_sync_targets_and_guards<'tcx>(
     }
     if promoted_any {
         propagate_body_fixed_point(tcx, env, instance, body, summaries, analysis);
+    }
+    // Pair an acquire block with `TerminatorKind::Drop` only when the dropped
+    // local is a freshly promoted or owned guard (never a pre-existing handle
+    // such as a channel `Sender` dropped at function or coroutine exit).
+    for &(acq_bb, acq_targets) in &acq_entries {
+        for rel_bb in analysis.drop_sync_release_blocks.iter() {
+            if rel_bb == acq_bb || !acq_targets.matches_any(&rel_targets[rel_bb]) {
+                continue;
+            }
+            let TerminatorKind::Drop { place, .. } = &body.basic_blocks[rel_bb].terminator.kind
+            else {
+                continue;
+            };
+            let is_promoted_guard = analysis.locally_acquired_guards.contains(place.local)
+                || (place.local.index() > body.arg_count
+                    && analysis.domains.guard_owned.contains(place.local));
+            if is_promoted_guard
+                && acquire_reaches_without_release(body, acq_bb, rel_bb, &empty_blocks)
+            {
+                paired.push((acq_bb, rel_bb));
+            }
+        }
     }
     paired
 }

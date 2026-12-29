@@ -551,9 +551,31 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     {
         flags.insert(SummaryFlags::RETURNS_UNKNOWN_RAW);
     }
+    let source_def_id = body.source.def_id();
+    let is_coroutine_body = tcx.is_coroutine(source_def_id)
+        || matches!(
+            tcx.def_kind(source_def_id),
+            rustc_hir::def::DefKind::SyntheticCoroutineBody
+        );
+    let trait_did = tcx
+        .opt_associated_item(source_def_id)
+        .and_then(|item| {
+            item.trait_item_def_id()
+                .map(|trait_item| tcx.parent(trait_item))
+                .or_else(|| item.trait_container(tcx))
+        });
+    let is_drop_fn = matches!(
+        instance.def,
+        ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
+    ) || trait_did.is_some_and(|did| tcx.is_lang_item(did, rustc_attr_ir::LangItem::Drop));
+    let is_future_poll =
+        trait_did.is_some_and(|did| tcx.is_lang_item(did, rustc_attr_ir::LangItem::Future));
     if has_unreleased_sync_acquire
         && !sync_returns_guard
         && !self_contained_sync_section
+        && !is_coroutine_body
+        && !is_drop_fn
+        && !is_future_poll
         && !analysis.domains.local_needs_drop(tcx, env, body, RETURN_PLACE)
         && body.args_iter().any(|local| {
             matches!(body.local_decls[local].ty.kind(), ty::Ref(..) | ty::RawPtr(..))
@@ -563,6 +585,8 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     }
     let has_unacquired_release = if super::obligations::is_refcount_alloc_method(tcx, env, instance, body)
         || flags.contains(SummaryFlags::RETURNS_GUARD)
+        || is_coroutine_body
+        || is_future_poll
     {
         false
     } else {
