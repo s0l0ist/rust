@@ -1,5 +1,5 @@
 use rustc_middle::middle::preempt::{
-    BodyEffect, DeferralCauseKind, PreemptSummary, ReturnObligation,
+    BodyEffect, DeferralCauseKind, DiagnosticCause, FnRole, PreemptSummary, SummaryFlags,
 };
 use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
 
@@ -12,74 +12,75 @@ pub(crate) enum CallbackBoundaryKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct DirectCallEffect {
     pub(crate) defer_terminator: bool,
-    pub(crate) defer_cause: Option<DeferralCauseKind>,
+    pub(crate) defer_cause: Option<DiagnosticCause>,
     pub(crate) emit_local_poison: bool,
     pub(crate) record_callee_poison: bool,
     pub(crate) dest_gets_tls_origin: bool,
     pub(crate) dest_gets_unknown_raw_origin: bool,
     pub(crate) dest_gets_guard_owned: bool,
     pub(crate) dest_gets_thread_id: bool,
-    pub(crate) taint_arg_mask: u64,
+    pub(crate) dest_gets_tls_value: bool,
+    pub(crate) taint_guard_arg_mask: u64,
+    pub(crate) taint_tls_arg_mask: u64,
     pub(crate) taint_unknown_raw_arg_mask: u64,
 }
 
-pub(crate) fn merge_return_obligation(
-    current: ReturnObligation,
-    next: ReturnObligation,
-) -> ReturnObligation {
-    use ReturnObligation::{None, Poison, TiedToArgs, TiedToReturn};
-
-    match (current, next) {
-        (Poison, _) | (_, Poison) => Poison,
-        (TiedToReturn, _) | (_, TiedToReturn) => TiedToReturn,
-        (TiedToArgs(a), TiedToArgs(b)) => TiedToArgs(a | b),
-        (None, obligation) | (obligation, None) => obligation,
-    }
-}
-
-pub(crate) fn compose_direct_call(
-    summary: PreemptSummary,
-    callee_self_emits_poison: bool,
-) -> DirectCallEffect {
+pub(crate) fn compose_direct_call(summary: PreemptSummary) -> DirectCallEffect {
     let mut effect = DirectCallEffect::default();
-
-    if !summary.is_runtime_internal && summary.body_effect == BodyEffect::RequiresCallerDeferral {
-        effect.defer_terminator = true;
-        effect.defer_cause = Some(summary.primary_cause);
+    if summary.is_runtime_internal() {
+        return effect;
     }
-    effect.dest_gets_unknown_raw_origin = summary.returns_unknown_raw;
+
+    if summary.body_effect == BodyEffect::RequiresCallerDeferral {
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(if summary.diagnostic_cause.is_unknown() {
+            DiagnosticCause::new(DeferralCauseKind::UnsafeNonPriv)
+        } else {
+            summary.diagnostic_cause
+        });
+    }
+    if summary.flags.contains(SummaryFlags::RETURNS_UNKNOWN_RAW) {
+        effect.dest_gets_unknown_raw_origin = true;
+    }
     effect.taint_unknown_raw_arg_mask = summary.unknown_raw_args_mask;
 
-    match summary.return_obligation {
-        ReturnObligation::TiedToReturn => {
-            effect.defer_terminator = true;
-            effect.defer_cause = Some(summary.primary_cause);
-            if summary.primary_cause == DeferralCauseKind::ThreadIdentity {
-                effect.dest_gets_thread_id = true;
-            }
-            if matches!(
-                summary.primary_cause,
-                DeferralCauseKind::TlsRoot | DeferralCauseKind::EscapingTlsHandle
-            ) {
-                effect.dest_gets_tls_origin = true;
-            } else {
-                effect.dest_gets_guard_owned = true;
-            }
-        }
-        ReturnObligation::TiedToArgs(mask) => {
-            effect.defer_terminator = true;
-            effect.defer_cause = Some(summary.primary_cause);
-            effect.taint_arg_mask = mask;
-        }
-        ReturnObligation::Poison => {
-            effect.record_callee_poison = true;
-            if !callee_self_emits_poison {
-                effect.emit_local_poison = true;
-                effect.defer_terminator = true;
-                effect.defer_cause = Some(DeferralCauseKind::IndefiniteEscalation);
-            }
-        }
-        ReturnObligation::None => {}
+    if summary.flags.contains(SummaryFlags::RETURNS_TLS_VALUE) {
+        effect.dest_gets_tls_value = true;
+    }
+    if summary.flags.contains(SummaryFlags::RETURNS_GUARD) {
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(DiagnosticCause::new(DeferralCauseKind::SpinOrBlockingSync));
+        effect.dest_gets_guard_owned = true;
+    }
+    if summary.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN) {
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(DiagnosticCause::new(DeferralCauseKind::TlsRoot));
+        effect.dest_gets_tls_origin = true;
+    }
+    if summary.flags.contains(SummaryFlags::RETURNS_THREAD_ID) {
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(DiagnosticCause::new(DeferralCauseKind::ThreadIdentity));
+        effect.dest_gets_thread_id = true;
+        effect.dest_gets_guard_owned = true;
+    }
+    if summary.guard_args_mask != 0 {
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(DiagnosticCause::new(DeferralCauseKind::SpinOrBlockingSync));
+        effect.taint_guard_arg_mask = summary.guard_args_mask;
+    }
+    if summary.tls_args_mask != 0 {
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(DiagnosticCause::new(DeferralCauseKind::EscapingTlsHandle));
+        effect.taint_tls_arg_mask = summary.tls_args_mask;
+    }
+    if summary.flags.contains(SummaryFlags::SELF_EMITS_POISON) {
+        effect.record_callee_poison = true;
+    }
+    if summary.flags.contains(SummaryFlags::CALLER_MUST_POISON) {
+        effect.record_callee_poison = true;
+        effect.emit_local_poison = true;
+        effect.defer_terminator = true;
+        effect.defer_cause = Some(DiagnosticCause::new(DeferralCauseKind::IndefiniteEscalation));
     }
 
     effect
@@ -94,110 +95,93 @@ pub(crate) fn compose_callback_into_boundary(
 ) -> PreemptSummary {
     let mut next = current;
 
+    if base.role == FnRole::SectionLeaf && kind == CallbackBoundaryKind::TlsRoot {
+        next.role = FnRole::Normal;
+    } else {
+        next.role = base.role;
+    }
+    next.body_effect = base.body_effect;
+
+    for flag in [
+        SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL,
+        SummaryFlags::RETURNS_UNKNOWN_RAW,
+        SummaryFlags::STORES_ARG_TO_UPVAR,
+    ] {
+        if callee_summary.flags.contains(flag) {
+            next.flags.insert(flag);
+        }
+    }
+    if callee_summary.flags.contains(SummaryFlags::RETURNS_TLS_VALUE)
+        && !next.has_any_return_obligation()
+    {
+        next.flags.insert(SummaryFlags::RETURNS_TLS_VALUE);
+    }
+
     match kind {
         CallbackBoundaryKind::Trampoline => {
-            next.stores_arg_to_upvar |= callee_summary.stores_arg_to_upvar;
+            for flag in [
+                SummaryFlags::SELF_EMITS_POISON,
+                SummaryFlags::CALLER_MUST_POISON,
+                SummaryFlags::RETURNS_GUARD,
+                SummaryFlags::RETURNS_TLS_ORIGIN,
+                SummaryFlags::RETURNS_THREAD_ID,
+            ] {
+                if callee_summary.flags.contains(flag) {
+                    next.flags.insert(flag);
+                }
+            }
+            if callee_summary.guard_args_mask != 0 {
+                next.guard_args_mask |= callback_arg_mask;
+            }
+            if callee_summary.tls_args_mask != 0 {
+                next.tls_args_mask |= callback_arg_mask;
+            }
             if callee_summary.unknown_raw_args_mask != 0 {
                 next.unknown_raw_args_mask |= callback_arg_mask;
             }
-            match callee_summary.return_obligation {
-                ReturnObligation::Poison => {
-                    next.return_obligation = ReturnObligation::Poison;
-                    next.primary_cause = DeferralCauseKind::IndefiniteEscalation;
-                }
-                ReturnObligation::TiedToReturn => {
-                    let update_cause = next.return_obligation == ReturnObligation::None
-                        || next.primary_cause == DeferralCauseKind::Unknown;
-                    next.return_obligation = merge_return_obligation(
-                        next.return_obligation,
-                        ReturnObligation::TiedToReturn,
-                    );
-                    if update_cause {
-                        next.primary_cause = callee_summary.primary_cause;
-                    }
-                }
-                ReturnObligation::TiedToArgs(_) => {
-                    let update_cause = next.return_obligation == ReturnObligation::None
-                        || next.primary_cause == DeferralCauseKind::Unknown;
-                    next.return_obligation = merge_return_obligation(
-                        next.return_obligation,
-                        ReturnObligation::TiedToArgs(callback_arg_mask),
-                    );
-                    if update_cause {
-                        next.primary_cause = callee_summary.primary_cause;
-                    }
-                }
-                ReturnObligation::None => {}
-            }
         }
         CallbackBoundaryKind::TlsRoot => {
-            if callee_summary.return_obligation == ReturnObligation::Poison
-                || callee_summary.escapes_arg_to_global
-            {
-                next.return_obligation = ReturnObligation::Poison;
-                next.primary_cause = DeferralCauseKind::IndefiniteEscalation;
-            } else if callee_summary.exposes_arg_addr
-                && next.return_obligation == ReturnObligation::None
-            {
-                next.return_obligation = ReturnObligation::TiedToReturn;
-                next.primary_cause = DeferralCauseKind::ThreadIdentity;
-            } else if callee_summary.returns_arg_addr
-                && next.return_obligation == ReturnObligation::None
-            {
-                next.return_obligation = ReturnObligation::TiedToReturn;
-                next.primary_cause = DeferralCauseKind::TlsRoot;
-            } else if callee_summary.return_obligation == ReturnObligation::TiedToReturn
-                && next.return_obligation == ReturnObligation::None
-            {
-                next.return_obligation = ReturnObligation::TiedToReturn;
-                next.primary_cause = callee_summary.primary_cause;
-            } else if (callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
-                || callee_summary.return_obligation != ReturnObligation::None)
-                && next.return_obligation != ReturnObligation::Poison
-            {
-                let callback_mask = if callback_arg_mask != 0 {
-                    callback_arg_mask
-                } else {
-                    2
-                };
-                next.return_obligation = merge_return_obligation(
-                    next.return_obligation,
-                    ReturnObligation::TiedToArgs(callback_mask),
-                );
+            if callee_summary.flags.contains(SummaryFlags::SELF_EMITS_POISON) {
+                next.flags.insert(SummaryFlags::SELF_EMITS_POISON);
             }
-            if callee_summary.stores_arg_to_upvar
-                && next.return_obligation != ReturnObligation::Poison
+            if callee_summary.flags.contains(SummaryFlags::CALLER_MUST_POISON)
+                || callee_summary.flags.contains(SummaryFlags::ESCAPES_ARG_TO_GLOBAL)
             {
-                let callback_mask = if callback_arg_mask != 0 { callback_arg_mask } else { 2 };
-                next.return_obligation = merge_return_obligation(
-                    next.return_obligation,
-                    ReturnObligation::TiedToArgs(callback_mask),
-                );
-                if next.return_obligation == ReturnObligation::TiedToArgs(callback_mask)
-                    || next.primary_cause == DeferralCauseKind::Unknown
-                {
-                    next.primary_cause = DeferralCauseKind::EscapingTlsHandle;
+                next.flags.insert(SummaryFlags::CALLER_MUST_POISON);
+            }
+            if callee_summary.flags.contains(SummaryFlags::EXPOSES_ARG_ADDR) {
+                next.flags.insert(SummaryFlags::RETURNS_THREAD_ID);
+            }
+            if callee_summary.flags.contains(SummaryFlags::RETURNS_ARG_ADDR) {
+                next.flags.insert(SummaryFlags::RETURNS_TLS_ORIGIN);
+            }
+            for flag in [
+                SummaryFlags::RETURNS_GUARD,
+                SummaryFlags::RETURNS_TLS_ORIGIN,
+                SummaryFlags::RETURNS_THREAD_ID,
+            ] {
+                if callee_summary.flags.contains(flag) {
+                    next.flags.insert(flag);
                 }
             }
+
+            let callback_mask = if callback_arg_mask != 0 { callback_arg_mask } else { 2 };
+            if callee_summary.flags.contains(SummaryFlags::STORES_ARG_TO_UPVAR)
+                || callee_summary.tls_args_mask != 0
+            {
+                next.tls_args_mask |= callback_mask;
+            }
+            if callee_summary.guard_args_mask != 0
+                || callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
+            {
+                next.guard_args_mask |= callback_mask;
+            }
             if callee_summary.unknown_raw_args_mask != 0 {
-                next.unknown_raw_args_mask |= if callback_arg_mask != 0 {
-                    callback_arg_mask
-                } else {
-                    2
-                };
+                next.unknown_raw_args_mask |= callback_mask;
             }
         }
     }
 
-    next.returns_unknown_raw |= callee_summary.returns_unknown_raw;
-    if next.return_obligation == ReturnObligation::None {
-        next.returns_tls_value |= callee_summary.returns_tls_value;
-    } else {
-        next.returns_tls_value = false;
-    }
-    next.body_effect = base.body_effect;
-    next.is_boundary = base.is_boundary;
-    next.is_runtime_internal = base.is_runtime_internal;
     next
 }
 
@@ -252,403 +236,299 @@ pub(crate) fn boundary_callback_arg_mask<'tcx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustc_middle::middle::preempt::{DiagnosticCause, IndirectShimDecision};
 
-    fn summary_with_obligation(
-        obligation: ReturnObligation,
-        cause: DeferralCauseKind,
-    ) -> PreemptSummary {
-        PreemptSummary {
-            body_effect: BodyEffect::SelfContainedDeferred,
-            return_obligation: obligation,
-            primary_cause: cause,
-            ..PreemptSummary::preemptible()
+    const CAUSES: [DeferralCauseKind; 14] = [
+        DeferralCauseKind::Unknown,
+        DeferralCauseKind::TlsRoot,
+        DeferralCauseKind::ThreadIdentity,
+        DeferralCauseKind::UnsafeNonPriv,
+        DeferralCauseKind::UnresolvedRawPtr,
+        DeferralCauseKind::EscapingTlsHandle,
+        DeferralCauseKind::OpaqueIndirectCall,
+        DeferralCauseKind::ForeignFunctionCall,
+        DeferralCauseKind::InlineAssembly,
+        DeferralCauseKind::MissingCrateMetadata,
+        DeferralCauseKind::SpinOrBlockingSync,
+        DeferralCauseKind::IndefiniteEscalation,
+        DeferralCauseKind::UnwindCleanup,
+        DeferralCauseKind::EncapsulatedTlsMethod,
+    ];
+
+    fn product_samples() -> Vec<PreemptSummary> {
+        let roles = [
+            FnRole::Normal,
+            FnRole::SectionLeaf,
+            FnRole::BoundaryTrampoline,
+            FnRole::RuntimeInternal,
+        ];
+        let effects = [
+            BodyEffect::Preemptible,
+            BodyEffect::SelfContainedDeferred,
+            BodyEffect::RequiresCallerDeferral,
+        ];
+        let masks = [0, 1, 2, 0b1010, u64::MAX];
+        let mut summaries = Vec::new();
+        for i in 0..56u32 {
+            let bits = (i.wrapping_mul(0x2a5b) ^ (i << (i % 7))) & 0x3fff;
+            summaries.push(PreemptSummary {
+                role: roles[i as usize % roles.len()],
+                body_effect: effects[(i as usize / 2) % effects.len()],
+                flags: SummaryFlags::from_bits_truncate(bits),
+                guard_args_mask: masks[i as usize % masks.len()],
+                tls_args_mask: masks[(i as usize * 3 + 1) % masks.len()],
+                unknown_raw_args_mask: masks[(i as usize * 2 + 2) % masks.len()],
+                arg_to_ret_mask: masks[(i as usize * 4 + 3) % masks.len()],
+                diagnostic_cause: DiagnosticCause::new(CAUSES[i as usize % CAUSES.len()]),
+            });
         }
+        summaries
+    }
+
+    fn without_self_poison(effect: DirectCallEffect) -> DirectCallEffect {
+        DirectCallEffect { record_callee_poison: false, ..effect }
     }
 
     #[test]
-    fn merge_return_obligation_is_associative_commutative_and_idempotent() {
-        let obligations = [
-            ReturnObligation::None,
-            ReturnObligation::TiedToReturn,
-            ReturnObligation::Poison,
-            ReturnObligation::TiedToArgs(0),
-            ReturnObligation::TiedToArgs(1),
-            ReturnObligation::TiedToArgs(2),
-            ReturnObligation::TiedToArgs(3),
-            ReturnObligation::TiedToArgs(u64::MAX),
-        ];
-
-        for a in obligations {
-            assert_eq!(merge_return_obligation(a, a), a);
-            for b in obligations {
-                assert_eq!(merge_return_obligation(a, b), merge_return_obligation(b, a));
-                for c in obligations {
-                    assert_eq!(
-                        merge_return_obligation(merge_return_obligation(a, b), c),
-                        merge_return_obligation(a, merge_return_obligation(b, c))
-                    );
+    fn summary_join_is_associative_commutative_and_idempotent() {
+        let summaries = product_samples();
+        for &a in &summaries {
+            assert_eq!(a.join(a), a);
+            for &b in &summaries {
+                assert_eq!(a.join(b), b.join(a));
+                for &c in &summaries {
+                    assert_eq!(a.join(b).join(c), a.join(b.join(c)));
                 }
             }
         }
     }
 
     #[test]
-    fn merge_return_obligation_obeys_dominance_and_argument_union() {
-        use ReturnObligation::{None, Poison, TiedToArgs, TiedToReturn};
-
-        for obligation in [None, TiedToReturn, TiedToArgs(17), TiedToArgs(u64::MAX)] {
-            assert_eq!(merge_return_obligation(Poison, obligation), Poison);
-            assert_eq!(merge_return_obligation(obligation, Poison), Poison);
-        }
-        for obligation in [None, TiedToArgs(17), TiedToArgs(u64::MAX)] {
-            assert_eq!(merge_return_obligation(TiedToReturn, obligation), TiedToReturn);
-            assert_eq!(merge_return_obligation(obligation, TiedToReturn), TiedToReturn);
-        }
-        assert_eq!(merge_return_obligation(None, TiedToArgs(5)), TiedToArgs(5));
-        assert_eq!(merge_return_obligation(TiedToArgs(5), TiedToArgs(10)), TiedToArgs(15));
-    }
-
-    #[test]
-    fn compose_direct_call_handles_self_and_callee_poison() {
-        let summary = summary_with_obligation(
-            ReturnObligation::Poison,
-            DeferralCauseKind::UnsafeNonPriv,
-        );
-        let uninstrumented = compose_direct_call(summary, false);
-        assert!(uninstrumented.record_callee_poison);
-        assert!(uninstrumented.emit_local_poison);
-        assert!(uninstrumented.defer_terminator);
-        assert_eq!(
-            uninstrumented.defer_cause,
-            Some(DeferralCauseKind::IndefiniteEscalation)
-        );
-
-        let self_instrumented = compose_direct_call(summary, true);
-        assert!(self_instrumented.record_callee_poison);
-        assert!(!self_instrumented.emit_local_poison);
-        assert!(!self_instrumented.defer_terminator);
-        assert_eq!(self_instrumented.defer_cause, None);
-    }
-
-    #[test]
-    fn compose_direct_call_tracks_return_origins_and_arguments() {
-        for (cause, tls, guard, thread_id) in [
-            (DeferralCauseKind::TlsRoot, true, false, false),
-            (DeferralCauseKind::EscapingTlsHandle, true, false, false),
-            (DeferralCauseKind::UnsafeNonPriv, false, true, false),
-            (DeferralCauseKind::ThreadIdentity, false, true, true),
-        ] {
-            let effect = compose_direct_call(
-                summary_with_obligation(ReturnObligation::TiedToReturn, cause),
-                false,
-            );
-            assert!(effect.defer_terminator);
-            assert_eq!(effect.defer_cause, Some(cause));
-            assert_eq!(effect.dest_gets_tls_origin, tls);
-            assert_eq!(effect.dest_gets_guard_owned, guard);
-            assert_eq!(effect.dest_gets_thread_id, thread_id);
-        }
-
-        let effect = compose_direct_call(
-            summary_with_obligation(ReturnObligation::TiedToArgs(0b1010), DeferralCauseKind::TlsRoot),
-            false,
-        );
-        assert!(effect.defer_terminator);
-        assert_eq!(effect.defer_cause, Some(DeferralCauseKind::TlsRoot));
-        assert_eq!(effect.taint_arg_mask, 0b1010);
-        assert!(!effect.dest_gets_tls_origin);
-        assert!(!effect.dest_gets_guard_owned);
-        assert!(!effect.dest_gets_thread_id);
-    }
-
-    #[test]
-    fn compose_direct_call_handles_caller_deferral_and_runtime_internal() {
-        let summary = PreemptSummary::requires_caller(DeferralCauseKind::ForeignFunctionCall);
-        let effect = compose_direct_call(summary, false);
-        assert!(effect.defer_terminator);
-        assert_eq!(effect.defer_cause, Some(DeferralCauseKind::ForeignFunctionCall));
-
-        let runtime_internal = PreemptSummary { is_runtime_internal: true, ..summary };
-        let effect = compose_direct_call(runtime_internal, false);
-        assert!(!effect.defer_terminator);
-        assert_eq!(effect.defer_cause, None);
-    }
-
-    #[test]
-    fn compose_direct_call_propagates_unknown_raw_argument_mask_without_deferring() {
+    fn diagnostic_cause_does_not_change_runtime_decisions() {
         let summary = PreemptSummary {
-            unknown_raw_args_mask: 0b1010,
-            ..PreemptSummary::preemptible()
+            body_effect: BodyEffect::RequiresCallerDeferral,
+            flags: SummaryFlags::RETURNS_GUARD
+                .union(SummaryFlags::RETURNS_TLS_ORIGIN)
+                .union(SummaryFlags::RETURNS_THREAD_ID)
+                .union(SummaryFlags::RETURNS_TLS_VALUE)
+                .union(SummaryFlags::SELF_EMITS_POISON),
+            guard_args_mask: 0b0101,
+            tls_args_mask: 0b1010,
+            unknown_raw_args_mask: 0b1000,
+            ..PreemptSummary::default()
         };
-        let effect = compose_direct_call(summary, false);
-        assert_eq!(effect.taint_unknown_raw_arg_mask, 0b1010);
-        assert!(!effect.defer_terminator);
-        assert_eq!(effect.taint_arg_mask, 0);
+        let baseline = compose_direct_call(summary);
+        let baseline_indirect = [
+            summary.indirect_shim_decision(false),
+            summary.indirect_shim_decision(true),
+        ];
+        for cause in CAUSES {
+            let with_cause = PreemptSummary {
+                diagnostic_cause: DiagnosticCause::new(cause),
+                ..summary
+            };
+            assert_eq!(
+                DirectCallEffect { defer_cause: None, ..compose_direct_call(with_cause) },
+                DirectCallEffect { defer_cause: None, ..baseline }
+            );
+            assert_eq!(
+                [
+                    with_cause.indirect_shim_decision(false),
+                    with_cause.indirect_shim_decision(true),
+                ],
+                baseline_indirect
+            );
+        }
     }
 
     #[test]
-    fn trampoline_callback_composition_merges_arguments_and_poison() {
-        let base = PreemptSummary {
-            body_effect: BodyEffect::SelfContainedDeferred,
-            is_boundary: true,
-            is_runtime_internal: true,
+    fn poison_flags_preserve_orthogonal_direct_and_boundary_effects() {
+        let independent_flags = [
+            SummaryFlags::RETURNS_GUARD,
+            SummaryFlags::RETURNS_TLS_ORIGIN,
+        ];
+        for flag in independent_flags {
+            let plain = PreemptSummary { flags: flag, ..PreemptSummary::default() };
+            let self_poison = PreemptSummary {
+                flags: flag.union(SummaryFlags::SELF_EMITS_POISON),
+                ..plain
+            };
+            assert_eq!(
+                without_self_poison(compose_direct_call(self_poison)),
+                compose_direct_call(plain)
+            );
+            assert_eq!(
+                plain.indirect_shim_decision(true),
+                self_poison.indirect_shim_decision(true)
+            );
+            let base = PreemptSummary::boundary();
+            let plain_boundary = compose_callback_into_boundary(
+                base,
+                base,
+                CallbackBoundaryKind::Trampoline,
+                plain,
+                1,
+            );
+            let poison_boundary = compose_callback_into_boundary(
+                base,
+                base,
+                CallbackBoundaryKind::Trampoline,
+                self_poison,
+                1,
+            );
+            assert_eq!(
+                poison_boundary,
+                PreemptSummary {
+                    flags: plain_boundary.flags.union(SummaryFlags::SELF_EMITS_POISON),
+                    ..plain_boundary
+                }
+            );
+            assert_eq!(compose_direct_call(self_poison).record_callee_poison, true);
+        }
+
+        let guard_args = PreemptSummary {
+            guard_args_mask: 0b101,
             ..PreemptSummary::default()
         };
-        let current = PreemptSummary {
-            return_obligation: ReturnObligation::TiedToArgs(0b0010),
-            ..PreemptSummary::default()
+        let poison_guard_args = PreemptSummary {
+            flags: SummaryFlags::SELF_EMITS_POISON,
+            ..guard_args
         };
-        let callback = summary_with_obligation(
-            ReturnObligation::TiedToArgs(0b1000),
-            DeferralCauseKind::OpaqueIndirectCall,
+        assert_eq!(
+            without_self_poison(compose_direct_call(poison_guard_args)),
+            compose_direct_call(guard_args)
         );
-        let merged = compose_callback_into_boundary(
+        assert_eq!(
+            guard_args.indirect_shim_decision(true),
+            poison_guard_args.indirect_shim_decision(true)
+        );
+        let base = PreemptSummary::boundary();
+        let plain_boundary = compose_callback_into_boundary(
             base,
-            current,
+            base,
             CallbackBoundaryKind::Trampoline,
-            callback,
+            guard_args,
             0b0100,
         );
-        assert_eq!(merged.return_obligation, ReturnObligation::TiedToArgs(0b0110));
-        assert_eq!(merged.primary_cause, DeferralCauseKind::OpaqueIndirectCall);
-
-        let poisoned = compose_callback_into_boundary(
-            base,
-            merged,
-            CallbackBoundaryKind::Trampoline,
-            summary_with_obligation(ReturnObligation::Poison, DeferralCauseKind::TlsRoot),
-            1,
-        );
-        assert_eq!(poisoned.return_obligation, ReturnObligation::Poison);
-        assert_eq!(poisoned.primary_cause, DeferralCauseKind::IndefiniteEscalation);
-        assert_eq!(poisoned.body_effect, base.body_effect);
-        assert_eq!(poisoned.is_boundary, base.is_boundary);
-        assert_eq!(poisoned.is_runtime_internal, base.is_runtime_internal);
-    }
-
-    #[test]
-    fn trampoline_callback_composition_propagates_return_ties() {
-        let base = PreemptSummary::default();
-        let callback = summary_with_obligation(
-            ReturnObligation::TiedToReturn,
-            DeferralCauseKind::ThreadIdentity,
-        );
-        let merged = compose_callback_into_boundary(
+        let poison_boundary = compose_callback_into_boundary(
             base,
             base,
             CallbackBoundaryKind::Trampoline,
-            callback,
-            1,
-        );
-        assert_eq!(merged.return_obligation, ReturnObligation::TiedToReturn);
-        assert_eq!(merged.primary_cause, DeferralCauseKind::ThreadIdentity);
-
-        let already_poisoned = PreemptSummary {
-            return_obligation: ReturnObligation::Poison,
-            primary_cause: DeferralCauseKind::IndefiniteEscalation,
-            ..PreemptSummary::default()
-        };
-        let preserved = compose_callback_into_boundary(
-            base,
-            already_poisoned,
-            CallbackBoundaryKind::Trampoline,
-            callback,
-            1,
-        );
-        assert_eq!(preserved.return_obligation, ReturnObligation::Poison);
-        assert_eq!(preserved.primary_cause, DeferralCauseKind::IndefiniteEscalation);
-    }
-
-    #[test]
-    fn trampoline_callback_propagates_upvar_store_without_return_tie() {
-        let base = PreemptSummary::default();
-        let callback = PreemptSummary {
-            stores_arg_to_upvar: true,
-            ..PreemptSummary::default()
-        };
-        let merged = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::Trampoline,
-            callback,
+            poison_guard_args,
             0b0100,
         );
-        assert!(merged.stores_arg_to_upvar);
-        assert_eq!(merged.return_obligation, ReturnObligation::None);
-    }
+        assert_eq!(
+            poison_boundary,
+            PreemptSummary {
+                flags: plain_boundary.flags.union(SummaryFlags::SELF_EMITS_POISON),
+                ..plain_boundary
+            }
+        );
 
-    #[test]
-    fn tls_root_callback_composition_handles_escape_and_address_exposure() {
-        let base = PreemptSummary::default();
-        let poisoned_callback = summary_with_obligation(
-            ReturnObligation::Poison,
-            DeferralCauseKind::UnsafeNonPriv,
+        let mixed = PreemptSummary {
+            flags: SummaryFlags::RETURNS_GUARD,
+            tls_args_mask: 0b1100,
+            ..PreemptSummary::default()
+        };
+        let effect = compose_direct_call(mixed);
+        assert!(effect.defer_terminator);
+        assert!(effect.dest_gets_guard_owned);
+        assert_eq!(effect.taint_tls_arg_mask, 0b1100);
+        assert_eq!(
+            effect.defer_cause,
+            Some(DiagnosticCause::new(DeferralCauseKind::EscapingTlsHandle))
         );
-        let poisoned = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            poisoned_callback,
-            0,
-        );
-        assert_eq!(poisoned.return_obligation, ReturnObligation::Poison);
-        assert_eq!(poisoned.primary_cause, DeferralCauseKind::IndefiniteEscalation);
+        assert_eq!(mixed.indirect_shim_decision(true), IndirectShimDecision::Poison);
 
-        let escaped = PreemptSummary { escapes_arg_to_global: true, ..PreemptSummary::default() };
-        let poisoned = compose_callback_into_boundary(
+        let base = PreemptSummary::boundary();
+        let callback = compose_callback_into_boundary(
             base,
             base,
-            CallbackBoundaryKind::TlsRoot,
-            escaped,
-            0,
-        );
-        assert_eq!(poisoned.return_obligation, ReturnObligation::Poison);
-        assert_eq!(poisoned.primary_cause, DeferralCauseKind::IndefiniteEscalation);
-
-        let exposes = PreemptSummary { exposes_arg_addr: true, ..PreemptSummary::default() };
-        let tied = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            exposes,
-            0,
-        );
-        assert_eq!(tied.return_obligation, ReturnObligation::TiedToReturn);
-        assert_eq!(tied.primary_cause, DeferralCauseKind::ThreadIdentity);
-
-        let returns = PreemptSummary { returns_arg_addr: true, ..PreemptSummary::default() };
-        let tied = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            returns,
-            0,
-        );
-        assert_eq!(tied.return_obligation, ReturnObligation::TiedToReturn);
-        assert_eq!(tied.primary_cause, DeferralCauseKind::TlsRoot);
-    }
-
-    #[test]
-    fn tls_root_callback_composition_handles_ties_and_deferral() {
-        let base = PreemptSummary::default();
-        let callback = summary_with_obligation(
-            ReturnObligation::TiedToReturn,
-            DeferralCauseKind::EscapingTlsHandle,
-        );
-        let tied = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            callback,
-            0,
-        );
-        assert_eq!(tied.return_obligation, ReturnObligation::TiedToReturn);
-        assert_eq!(tied.primary_cause, DeferralCauseKind::EscapingTlsHandle);
-
-        let args_callback = summary_with_obligation(
-            ReturnObligation::TiedToArgs(0b1000),
-            DeferralCauseKind::OpaqueIndirectCall,
-        );
-        let args_tied = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            args_callback,
+            CallbackBoundaryKind::Trampoline,
+            mixed,
             0b0010,
         );
-        assert_eq!(args_tied.return_obligation, ReturnObligation::TiedToArgs(0b0010));
-        assert_eq!(args_tied.primary_cause, DeferralCauseKind::Unknown);
-
-        let default_mask = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            args_callback,
-            0,
-        );
-        assert_eq!(default_mask.return_obligation, ReturnObligation::TiedToArgs(2));
-
-        let requires_caller = PreemptSummary::requires_caller(DeferralCauseKind::ForeignFunctionCall);
-        let deferral_tie = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            requires_caller,
-            0b0100,
-        );
-        assert_eq!(deferral_tie.return_obligation, ReturnObligation::TiedToArgs(0b0100));
-
-        let existing_args = PreemptSummary {
-            return_obligation: ReturnObligation::TiedToArgs(1),
-            ..PreemptSummary::default()
-        };
-        let merged_args = compose_callback_into_boundary(
-            base,
-            existing_args,
-            CallbackBoundaryKind::TlsRoot,
-            requires_caller,
-            4,
-        );
-        assert_eq!(merged_args.return_obligation, ReturnObligation::TiedToArgs(5));
-
-        let existing_poison = PreemptSummary {
-            return_obligation: ReturnObligation::Poison,
-            ..PreemptSummary::default()
-        };
-        let preserved = compose_callback_into_boundary(
-            base,
-            existing_poison,
-            CallbackBoundaryKind::TlsRoot,
-            requires_caller,
-            4,
-        );
-        assert_eq!(preserved.return_obligation, ReturnObligation::Poison);
+        assert!(callback.flags.contains(SummaryFlags::RETURNS_GUARD));
+        assert_eq!(callback.tls_args_mask, 0b0010);
     }
 
     #[test]
-    fn tls_root_callback_upvar_store_ties_arguments_to_escaping_tls_handle() {
-        let base = PreemptSummary::default();
-        let callback = PreemptSummary {
-            stores_arg_to_upvar: true,
-            ..PreemptSummary::default()
-        };
-        let tied = compose_callback_into_boundary(
-            base,
-            base,
-            CallbackBoundaryKind::TlsRoot,
-            callback,
-            0b0100,
-        );
-        assert_eq!(tied.return_obligation, ReturnObligation::TiedToArgs(0b0100));
-        assert_eq!(tied.primary_cause, DeferralCauseKind::EscapingTlsHandle);
+    fn direct_and_indirect_decisions_correspond_for_product_combinations() {
+        let flags = [
+            SummaryFlags::EMPTY,
+            SummaryFlags::RETURNS_UNKNOWN_RAW,
+            SummaryFlags::SELF_EMITS_POISON,
+            SummaryFlags::CALLER_MUST_POISON,
+            SummaryFlags::RETURNS_GUARD,
+            SummaryFlags::RETURNS_TLS_ORIGIN,
+            SummaryFlags::RETURNS_THREAD_ID,
+            SummaryFlags::RETURNS_UNKNOWN_RAW
+                .union(SummaryFlags::SELF_EMITS_POISON)
+                .union(SummaryFlags::CALLER_MUST_POISON)
+                .union(SummaryFlags::RETURNS_GUARD)
+                .union(SummaryFlags::RETURNS_TLS_ORIGIN)
+                .union(SummaryFlags::RETURNS_THREAD_ID),
+        ];
+        let masks = [0, 1, 0b1010];
+        let effects = [
+            BodyEffect::Preemptible,
+            BodyEffect::SelfContainedDeferred,
+            BodyEffect::RequiresCallerDeferral,
+        ];
+        for body_effect in effects {
+            for flags in flags {
+                for guard_args_mask in masks {
+                    for tls_args_mask in masks {
+                        for output_is_guard_free in [false, true] {
+                            let summary = PreemptSummary {
+                                body_effect,
+                                flags,
+                                guard_args_mask,
+                                tls_args_mask,
+                                ..PreemptSummary::default()
+                            };
+                            let direct = compose_direct_call(summary);
+                            let indirect = summary.indirect_shim_decision(output_is_guard_free);
+                            let poison_required = flags.contains(SummaryFlags::CALLER_MUST_POISON)
+                                || flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN)
+                                || guard_args_mask != 0
+                                || tls_args_mask != 0
+                                || (output_is_guard_free
+                                    && (flags.contains(SummaryFlags::RETURNS_GUARD)
+                                        || flags.contains(SummaryFlags::RETURNS_THREAD_ID)));
+                            let expected = if poison_required {
+                                IndirectShimDecision::Poison
+                            } else if body_effect == BodyEffect::RequiresCallerDeferral {
+                                IndirectShimDecision::DeferOnly
+                            } else {
+                                IndirectShimDecision::None
+                            };
+                            assert_eq!(indirect, expected);
 
-        let poisoned = PreemptSummary {
-            return_obligation: ReturnObligation::Poison,
-            primary_cause: DeferralCauseKind::IndefiniteEscalation,
-            ..PreemptSummary::default()
-        };
-        let preserved = compose_callback_into_boundary(
-            base,
-            poisoned,
-            CallbackBoundaryKind::TlsRoot,
-            callback,
-            0b0100,
-        );
-        assert_eq!(preserved.return_obligation, ReturnObligation::Poison);
-        assert_eq!(preserved.primary_cause, DeferralCauseKind::IndefiniteEscalation);
-
-        let tied_to_return = PreemptSummary {
-            return_obligation: ReturnObligation::TiedToReturn,
-            primary_cause: DeferralCauseKind::TlsRoot,
-            ..PreemptSummary::default()
-        };
-        let preserved = compose_callback_into_boundary(
-            base,
-            tied_to_return,
-            CallbackBoundaryKind::TlsRoot,
-            callback,
-            0b0100,
-        );
-        assert_eq!(preserved.return_obligation, ReturnObligation::TiedToReturn);
+                            if direct.taint_guard_arg_mask != 0
+                                || direct.taint_tls_arg_mask != 0
+                                || direct.emit_local_poison
+                            {
+                                assert_eq!(indirect, IndirectShimDecision::Poison);
+                            }
+                            if direct.dest_gets_unknown_raw_origin {
+                                assert!(flags.contains(SummaryFlags::RETURNS_UNKNOWN_RAW));
+                            }
+                            if direct.defer_cause
+                                == Some(DiagnosticCause::new(DeferralCauseKind::IndefiniteEscalation))
+                            {
+                                assert_eq!(indirect, IndirectShimDecision::Poison);
+                            }
+                            if direct.defer_terminator
+                                && output_is_guard_free
+                                && !flags.contains(SummaryFlags::RETURNS_UNKNOWN_RAW)
+                            {
+                                assert_ne!(indirect, IndirectShimDecision::None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -197,6 +197,7 @@ impl_erasable_for_types_with_no_type_params! {
     Option<rustc_hir::CoroutineKind>,
     Option<rustc_middle::middle::preempt::PreemptSummary>,
     rustc_middle::middle::preempt::PreemptSummary,
+    rustc_middle::middle::preempt::PreemptTyProps,
     Option<rustc_middle::middle::stability::DeprecationEntry>,
     Option<rustc_middle::ty::AsyncDestructor>,
     Option<rustc_middle::ty::Destructor>,

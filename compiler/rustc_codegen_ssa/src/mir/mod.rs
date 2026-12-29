@@ -4,7 +4,7 @@ use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::middle::preempt::{
-    BodyEffect, is_preempt_boundary_attr, is_preempt_runtime_attr,
+    BodyEffect, SummaryFlags, is_preempt_boundary_attr, is_preempt_runtime_attr,
 };
 use rustc_middle::mir;
 use rustc_middle::mir::{Body, Local, UnwindTerminateReason, traversal};
@@ -244,16 +244,23 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 
     if tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
         let summary = rustc_middle::middle::preempt::lookup_codegen_summary(tcx, instance);
-        if summary.is_section_protected_leaf {
+        if summary.is_section_protected_leaf() {
             start_bx.mark_fn_preempt_section_leaf(llfn);
         } else if tcx.sess.opts.unstable_opts.preempt_mode.emits_async_safepoints()
             && summary.body_effect == BodyEffect::Preemptible
-            && !summary.is_runtime_internal
-            && !summary.is_boundary
+            && !summary.is_runtime_internal()
+            && !summary.is_boundary()
             && !is_preempt_runtime_attr(tcx, instance.def_id())
             && !is_preempt_boundary_attr(tcx, instance.def_id())
         {
-            start_bx.mark_fn_preempt_safe(llfn);
+            if !summary
+                .flags
+                .contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
+            {
+                start_bx.mark_fn_preempt_safe_leaf(llfn);
+            } else {
+                start_bx.mark_fn_preempt_safe(llfn);
+            }
         }
     }
 

@@ -1,14 +1,12 @@
 use std::cell::Cell;
 
-use rustc_data_structures::fx::FxHashSet;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
+use rustc_middle::middle::preempt::PreemptTyProps;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
-use rustc_trait_selection::infer::TyCtxtInferExt as _;
-use rustc_trait_selection::traits;
-use rustc_span::{Spanned, sym};
+use rustc_span::sym;
 use super::sync_locks::{SyncTarget, SyncTargetBase};
 
 const FLAG_GUARD_FREE_KNOWN: u8 = 1 << 0;
@@ -25,6 +23,66 @@ pub(crate) enum PointerOrigin {
     Tls,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SmallLocalSet {
+    inline: [Option<Local>; 4],
+    len: u8,
+    overflow: Option<Box<DenseBitSet<Local>>>,
+}
+
+impl SmallLocalSet {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow.is_none()
+    }
+
+    pub(crate) fn insert(&mut self, local: Local, domain_size: usize) -> bool {
+        if let Some(overflow) = &mut self.overflow {
+            return overflow.insert(local);
+        }
+
+        let len = usize::from(self.len);
+        if self.inline[..len].contains(&Some(local)) {
+            return false;
+        }
+        if len < self.inline.len() {
+            self.inline[len] = Some(local);
+            self.len += 1;
+            return true;
+        }
+
+        let mut overflow = DenseBitSet::new_empty(domain_size);
+        for existing in self.inline[..len].iter().flatten().copied() {
+            overflow.insert(existing);
+        }
+        let inserted = overflow.insert(local);
+        self.overflow = Some(Box::new(overflow));
+        inserted
+    }
+
+    pub(crate) fn extend_from(&mut self, other: &Self, domain_size: usize) -> bool {
+        let mut changed = false;
+        other.for_each(|local| changed |= self.insert(local, domain_size));
+        changed
+    }
+
+    pub(crate) fn for_each(&self, mut f: impl FnMut(Local)) {
+        if let Some(overflow) = &self.overflow {
+            for local in overflow.iter() {
+                f(local);
+            }
+        } else {
+            for local in self.inline[..usize::from(self.len)].iter().flatten().copied() {
+                f(local);
+            }
+        }
+    }
+}
+
 pub(crate) struct AbstractState {
     pub(crate) ptr_origin: IndexVec<Local, PointerOrigin>,
     local_ty_flags: IndexVec<Local, Cell<u8>>,
@@ -37,7 +95,7 @@ pub(crate) struct AbstractState {
     pub(crate) arg_dep_masks: IndexVec<Local, u64>,
     pub(crate) global_static_locals: DenseBitSet<Local>,
     pub(crate) global_mut_static_locals: DenseBitSet<Local>,
-    pub(crate) mut_ref_target: IndexVec<Local, Option<Local>>,
+    pub(crate) mut_ref_targets: IndexVec<Local, SmallLocalSet>,
     pub(crate) closure_upvars: IndexVec<Local, Vec<Local>>,
 }
 
@@ -66,7 +124,7 @@ impl AbstractState {
             arg_dep_masks: IndexVec::from_elem_n(0u64, local_count),
             global_static_locals: DenseBitSet::new_empty(local_count),
             global_mut_static_locals: DenseBitSet::new_empty(local_count),
-            mut_ref_target: IndexVec::from_elem_n(None, local_count),
+            mut_ref_targets: IndexVec::from_elem_n(SmallLocalSet::new(), local_count),
             closure_upvars: IndexVec::from_elem_n(Vec::new(), local_count),
         };
 
@@ -229,132 +287,6 @@ impl AbstractState {
         op.place().map_or(PointerOrigin::SafePrivate, |place| self.place_origin(place))
     }
 
-    pub(crate) fn operand_origin_deref(&self, op: &Operand<'_>) -> PointerOrigin {
-        let Some(place) = op.place() else {
-            return PointerOrigin::SafePrivate;
-        };
-        let base = self.ptr_origin[place.local];
-        self.mut_ref_target[place.local]
-            .map_or(base, |target| base.max(self.ptr_origin[target]))
-    }
-
-    pub(crate) fn local_holds_obligation(&self, local: Local) -> bool {
-        self.guard_owned.contains(local) || self.ptr_origin[local] == PointerOrigin::Tls
-    }
-
-    pub(crate) fn operand_holds_obligation<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        env: TypingEnv<'tcx>,
-        body: &Body<'tcx>,
-        op: &Operand<'tcx>,
-    ) -> bool {
-        self.operand_origin(tcx, env, op) == PointerOrigin::Tls
-            || self.operand_has_guard(tcx, env, body, op)
-    }
-
-    pub(crate) fn rvalue_origin<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        env: TypingEnv<'tcx>,
-        body: &Body<'tcx>,
-        value: &Rvalue<'tcx>,
-    ) -> PointerOrigin {
-        match value {
-            Rvalue::Use(operand, _) => self.operand_origin(tcx, env, operand),
-            Rvalue::Cast(kind, operand, dst) => match kind {
-                CastKind::PointerCoercion(..)
-                | CastKind::PtrToPtr
-                | CastKind::PointerExposeProvenance
-                | CastKind::FnPtrToPtr
-                | CastKind::BoxDerefTransmute => self.operand_origin(tcx, env, operand),
-                CastKind::Transmute => {
-                    let origin = self.operand_origin(tcx, env, operand);
-                    let src = operand.ty(&body.local_decls, tcx);
-                    let src_is_pointer_like = ptr_like_pointee(tcx, src, 0).is_some()
-                        || matches!(src.kind(), ty::FnPtr(..));
-                    if ty_contains_fn_ptr(*dst) && !src_is_pointer_like {
-                        origin.max(PointerOrigin::UnknownRaw)
-                    } else {
-                        origin
-                    }
-                }
-                CastKind::PointerWithExposedProvenance => {
-                    let small_integer = matches!(
-                        operand,
-                        Operand::Constant(constant)
-                            if matches!(
-                                constant.const_,
-                                Const::Val(
-                                    ConstValue::Scalar(interpret::Scalar::Int(int)),
-                                    _
-                                ) if int.to_bits_unchecked() <= 4096
-                            )
-                    );
-                    if small_integer && !ty_contains_fn_ptr(*dst) {
-                        self.operand_origin(tcx, env, operand)
-                    } else {
-                        self.operand_origin(tcx, env, operand).max(PointerOrigin::UnknownRaw)
-                    }
-                }
-                _ => PointerOrigin::SafePrivate,
-            },
-            Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
-                let base = self.place_origin(*place);
-                if base >= PointerOrigin::UnknownRaw {
-                    return base;
-                }
-                if matches!(value, Rvalue::RawPtr(..))
-                    && self.global_static_locals.contains(place.local)
-                    && !place.ty(body, tcx).ty.peel_refs().is_freeze(tcx, env)
-                {
-                    PointerOrigin::UnknownRaw
-                } else {
-                    PointerOrigin::SafePrivate
-                }
-            }
-            Rvalue::Reborrow(_, _, place) | Rvalue::CopyForDeref(place) => {
-                self.place_origin(*place)
-            }
-            Rvalue::ThreadLocalRef(_) => PointerOrigin::Tls,
-            Rvalue::Repeat(operand, _) | Rvalue::WrapUnsafeBinder(operand, _) => {
-                self.operand_origin(tcx, env, operand)
-            }
-            Rvalue::Aggregate(_, operands) => operands.iter().fold(
-                PointerOrigin::SafePrivate,
-                |origin, operand| origin.max(self.operand_origin(tcx, env, operand)),
-            ),
-            Rvalue::BinaryOp(_, operands) => self
-                .operand_origin(tcx, env, &operands.0)
-                .max(self.operand_origin(tcx, env, &operands.1)),
-            _ => PointerOrigin::SafePrivate,
-        }
-    }
-
-    pub(crate) fn rvalue_transfers_guard<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        env: TypingEnv<'tcx>,
-        body: &Body<'tcx>,
-        value: &Rvalue<'tcx>,
-    ) -> bool {
-        let operand_transfers = |operand: &Operand<'tcx>| {
-            self.operand_has_guard(tcx, env, body, operand)
-        };
-        match value {
-            Rvalue::Use(operand, _)
-            | Rvalue::Cast(_, operand, _)
-            | Rvalue::Repeat(operand, _)
-            | Rvalue::WrapUnsafeBinder(operand, _) => operand_transfers(operand),
-            Rvalue::Aggregate(_, operands) => operands.iter().any(operand_transfers),
-            Rvalue::Ref(_, _, place)
-            | Rvalue::RawPtr(_, place)
-            | Rvalue::Reborrow(_, _, place)
-            | Rvalue::CopyForDeref(place) => self.place_has_guard(tcx, env, body, *place),
-            _ => false,
-        }
-    }
-
     pub(crate) fn place_has_raw_deref<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
@@ -480,9 +412,8 @@ impl AbstractState {
 
     pub(crate) fn taint_target_with_guard(&mut self, local: Local) -> bool {
         let mut changed = self.guard_owned.insert(local);
-        if let Some(target) = self.mut_ref_target[local] {
-            changed |= self.guard_owned.insert(target);
-        }
+        self.mut_ref_targets[local]
+            .for_each(|target| changed |= self.guard_owned.insert(target));
         for upvar in self.closure_upvars[local].iter().copied() {
             changed |= self.guard_owned.insert(upvar);
         }
@@ -508,110 +439,15 @@ pub(crate) fn def_id_is_ptr_addr(tcx: TyCtxt<'_>, def_id: rustc_hir::def_id::Def
 
 pub(crate) fn ty_owns_dyn<'tcx>(
     tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
+    _env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
-    let mut pending = vec![ty];
-    let mut seen = FxHashSet::default();
-    let mut steps = 0usize;
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        steps += 1;
-        if steps > 128 {
-            return false;
-        }
-        match cur.kind() {
-            ty::Dynamic(..) if !ty_is_send(tcx, env, cur) => return true,
-            ty::Dynamic(..) => {}
-            ty::Ref(..) | ty::RawPtr(..) => {}
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() {
-                    continue;
-                }
-                if adt.is_box()
-                    || tcx.is_diagnostic_item(sym::Vec, adt.did())
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                {
-                    if let Some(elem) = args.types().next() {
-                        pending.push(elem);
-                    }
-                    continue;
-                }
-                for field in adt.all_fields() {
-                    if let Ok(field_ty) =
-                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    {
-                        pending.push(field_ty);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    ty.preempt_ty_props(tcx).contains(PreemptTyProps::OWNS_DYN)
 }
 
 #[inline]
-pub(crate) fn ty_contains_fn_ptr<'tcx>(ty: Ty<'tcx>) -> bool {
-    fn walk<'tcx>(ty: Ty<'tcx>, budget: &mut usize) -> bool {
-        match ty.kind() {
-            ty::Bool
-            | ty::Char
-            | ty::Int(_)
-            | ty::Uint(_)
-            | ty::Float(_)
-            | ty::Str
-            | ty::Never
-            | ty::FnDef(..)
-            | ty::Foreign(_)
-            | ty::Param(_)
-            | ty::Error(_) => false,
-            ty::FnPtr(..) => true,
-            ty::Ref(_, inner, _)
-            | ty::RawPtr(inner, _)
-            | ty::Slice(inner)
-            | ty::Array(inner, _)
-            | ty::Pat(inner, _) => {
-                if *budget == 0 {
-                    return false;
-                }
-                *budget -= 1;
-                walk(inner, budget)
-            }
-            ty::Tuple(elems) => {
-                for elem in elems.iter() {
-                    if *budget == 0 {
-                        return false;
-                    }
-                    *budget -= 1;
-                    if walk(elem, budget) {
-                        return true;
-                    }
-                }
-                false
-            }
-            ty::Adt(_, args) => {
-                for elem in args.types() {
-                    if *budget == 0 {
-                        return false;
-                    }
-                    *budget -= 1;
-                    if walk(elem, budget) {
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-    let mut budget = 64usize;
-    walk(ty, &mut budget)
+pub(crate) fn ty_contains_fn_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    ty.preempt_ty_props(tcx).contains(PreemptTyProps::CONTAINS_FN_PTR)
 }
 
 pub(crate) fn ty_can_carry_unknown_raw<'tcx>(
@@ -620,99 +456,24 @@ pub(crate) fn ty_can_carry_unknown_raw<'tcx>(
     ty: Ty<'tcx>,
 ) -> bool {
     matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..))
-        || ty_contains_fn_ptr(ty)
+        || ty_contains_fn_ptr(tcx, ty)
         || !ty_is_send(tcx, env, ty)
 }
 
 pub(crate) fn ty_contains_non_send_shared_ref<'tcx>(
     tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
+    _env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
-    let mut pending = vec![ty];
-    let mut seen = FxHashSet::default();
-    let mut steps = 0usize;
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        steps += 1;
-        if steps > 128 {
-            return false;
-        }
-        match cur.kind() {
-            ty::Ref(_, _, ty::Mutability::Not) => {
-                if !ty_is_send(tcx, env, cur) {
-                    return true;
-                }
-            }
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() || adt.is_union() {
-                    continue;
-                }
-                for field in adt.all_fields() {
-                    if let Ok(field_ty) =
-                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    {
-                        pending.push(field_ty);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    ty.preempt_ty_props(tcx).contains(PreemptTyProps::CONTAINS_NON_SEND_SHARED_REF)
 }
 
 pub(crate) fn ty_contains_ptr_or_ref<'tcx>(
     tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
+    _env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
-    let mut pending = vec![ty];
-    let mut seen = FxHashSet::default();
-    let mut steps = 0usize;
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        steps += 1;
-        if steps > 128 {
-            return true;
-        }
-        match cur.kind() {
-            ty::RawPtr(..) | ty::Ref(..) | ty::Dynamic(..) | ty::FnPtr(..) => return true,
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Closure(_, args) | ty::Coroutine(_, args) | ty::CoroutineClosure(_, args) => {
-                pending.extend(args.types());
-            }
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() {
-                    continue;
-                }
-                if adt.is_box()
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Vec, adt.did())
-                    || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull)
-                {
-                    return true;
-                }
-                for field in adt.all_fields() {
-                    if let Ok(field_ty) =
-                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    {
-                        pending.push(field_ty);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    ty.preempt_ty_props(tcx).contains(PreemptTyProps::CONTAINS_PTR_OR_REF)
 }
 
 pub(crate) fn ptr_like_pointee<'tcx>(
@@ -1180,105 +941,60 @@ pub(crate) fn rvalue_is_global_static<'tcx>(
     }
 }
 
-pub(crate) fn def_id_is_provenance_preserving<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    func: &Operand<'tcx>,
-    args: &[Spanned<Operand<'tcx>>],
-    output: Ty<'tcx>,
-    state: &AbstractState,
-) -> bool {
-    let ty::FnDef(def_id, _) = func.ty(&body.local_decls, tcx).kind() else {
-        return false;
-    };
-    let Some(name) = tcx.opt_item_name(def_id) else { return false };
-    let private_args = args
-        .iter()
-        .all(|arg| {
-            state.operand_origin(tcx, TypingEnv::fully_monomorphized(), &arg.node)
-                == PointerOrigin::SafePrivate
-        });
-    let pointer_method = matches!(
-        name.as_str(),
-        "as_ptr"
-            | "as_mut_ptr"
-            | "add"
-            | "sub"
-            | "offset"
-            | "byte_add"
-            | "byte_sub"
-            | "byte_offset"
-            | "wrapping_add"
-            | "wrapping_sub"
-            | "wrapping_offset"
-            | "wrapping_byte_add"
-            | "wrapping_byte_sub"
-            | "wrapping_byte_offset"
-            | "cast"
-            | "cast_const"
-            | "cast_mut"
-    );
-    let is_pointer_type = |ty: Ty<'tcx>| match ty.kind() {
-        ty::RawPtr(..) => true,
-        ty::Ref(_, pointee, _) => matches!(pointee.kind(), ty::Slice(..) | ty::RawPtr(..)),
-        _ => false,
-    };
-    if tcx.crate_name(def_id.krate) == sym::core
-        && pointer_method
-        && !args.is_empty()
-        && is_pointer_type(args[0].node.ty(&body.local_decls, tcx))
-        && is_pointer_type(output)
-        && private_args
-    {
-        return true;
-    }
-    matches!(tcx.crate_name(def_id.krate), sym::alloc | sym::std)
-        && matches!(name.as_str(), "new" | "with_capacity")
-        && output.is_preempt_value(tcx, TypingEnv::fully_monomorphized())
-        && private_args
-}
-
-pub(crate) fn compute_preempt_ty_is_send<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    match ty.kind() {
-        ty::Int(_)
-        | ty::Uint(_)
-        | ty::Float(_)
-        | ty::Bool
-        | ty::Char
-        | ty::Str
-        | ty::Never
-        | ty::FnDef(..)
-        | ty::FnPtr(..) => return true,
-        ty::RawPtr(..) => return false,
-        _ => {}
-    }
-    let Some(send_trait) = tcx.lang_items().send_trait() else {
-        return false;
-    };
-    let env = TypingEnv::fully_monomorphized();
-    let (infcx, param_env) = tcx.infer_ctxt().ignoring_regions().build_with_typing_env(env);
-    traits::type_known_to_meet_bound_modulo_regions(&infcx, param_env, ty, send_trait)
-}
-
-pub(crate) fn ty_is_send<'tcx>(tcx: TyCtxt<'tcx>, _env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> bool {
-    match ty.kind() {
-        ty::Int(_)
-        | ty::Uint(_)
-        | ty::Float(_)
-        | ty::Bool
-        | ty::Char
-        | ty::Str
-        | ty::Never
-        | ty::FnDef(..)
-        | ty::FnPtr(..) => true,
-        ty::RawPtr(..) => false,
-        _ => tcx.preempt_ty_is_send(tcx.erase_and_anonymize_regions(ty)),
-    }
+pub(crate) fn ty_is_send<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> bool {
+    ty.is_preempt_send(tcx, env)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PointerOrigin;
+    use super::{PointerOrigin, SmallLocalSet};
+    use rustc_middle::mir::Local;
+
+    fn locals(set: &SmallLocalSet) -> Vec<Local> {
+        let mut locals = Vec::new();
+        set.for_each(|local| locals.push(local));
+        locals
+    }
+
+    #[test]
+    fn small_local_set_inserts_and_deduplicates() {
+        let mut set = SmallLocalSet::new();
+        let local = Local::from_usize(2);
+        assert!(set.is_empty());
+        assert!(set.insert(local, 16));
+        assert!(!set.is_empty());
+        assert!(!set.insert(local, 16));
+        assert_eq!(locals(&set), vec![local]);
+    }
+
+    #[test]
+    fn small_local_set_transitions_to_dense_overflow() {
+        let mut set = SmallLocalSet::new();
+        let expected = (0..6).map(Local::from_usize).collect::<Vec<_>>();
+        for local in expected.iter().copied() {
+            assert!(set.insert(local, 8));
+        }
+        assert!(!set.insert(expected[5], 8));
+        let mut actual = locals(&set);
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn small_local_set_extends_and_reports_changes() {
+        let mut set = SmallLocalSet::new();
+        let mut other = SmallLocalSet::new();
+        let a = Local::from_usize(1);
+        let b = Local::from_usize(3);
+        assert!(set.insert(a, 8));
+        assert!(other.insert(a, 8));
+        assert!(other.insert(b, 8));
+        assert!(set.extend_from(&other, 8));
+        assert!(!set.extend_from(&other, 8));
+        let mut actual = locals(&set);
+        actual.sort();
+        assert_eq!(actual, vec![a, b]);
+    }
 
     #[test]
     fn pointer_origin_order_tracks_increasing_uncertainty() {
@@ -1343,18 +1059,26 @@ pub(crate) fn place_sync_targets(
     place: Place<'_>,
     treat_local_as_base: bool,
 ) -> SyncTargetSet {
-    let first_field = place.projection.iter().find_map(|elem| match elem {
-        ProjectionElem::Field(field, _) => Some(field),
-        _ => None,
-    });
     let mut out = SyncTargetSet::default();
     let existing = local_targets[place.local];
     if !existing.is_empty() {
         for target in existing.iter() {
-            out.insert(SyncTarget { base: target.base, field: target.field.or(first_field) });
+            let mut target = target;
+            for elem in place.projection.iter() {
+                if let ProjectionElem::Field(field, _) = elem {
+                    target.push_field(field);
+                }
+            }
+            out.insert(target);
         }
     } else if treat_local_as_base {
-        out.insert(SyncTarget { base: SyncTargetBase::Local(place.local), field: first_field });
+        let mut target = SyncTarget::new(SyncTargetBase::Local(place.local));
+        for elem in place.projection.iter() {
+            if let ProjectionElem::Field(field, _) = elem {
+                target.push_field(field);
+            }
+        }
+        out.insert(target);
     }
     out
 }
@@ -1371,10 +1095,7 @@ pub(crate) fn operand_sync_targets<'tcx>(
             if let Some((def_id, offset)) = constant_global_static_target(tcx, constant)
                 && !tcx.is_thread_local_static(def_id)
             {
-                out.insert(SyncTarget {
-                    base: SyncTargetBase::Static(def_id, offset),
-                    field: None,
-                });
+                out.insert(SyncTarget::new(SyncTargetBase::Static(def_id, offset)));
             }
             out
         }

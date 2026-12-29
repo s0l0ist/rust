@@ -34,9 +34,9 @@ thread_local! {
 // CHECK-NOT: reify_preempt
 // CHECK: ret
 // CHECK-LABEL: define internal {{.*}}try_with{{.*}}caller_local_key_with_non_leaf
-// CHECK-COUNT-1: call void @{{.*}}compiler_enter_fast{{.*}}()
+// CHECK-COUNT-1: [[STATE:%.*]] = {{(tail )?}}call {{.*}}ptr @{{.*}}compiler_enter_fast{{.*}}()
 // CHECK-NOT: compiler_enter_fast
-// CHECK-COUNT-1: call void @{{.*}}compiler_exit{{.*}}()
+// CHECK-COUNT-1: {{(tail )?}}call void @{{.*}}compiler_exit_with{{.*}}(ptr {{.*}}[[STATE]])
 // CHECK-NOT: compiler_exit
 // CHECK-NOT: reify_preempt
 // CHECK: ret

@@ -1,10 +1,10 @@
 use rustc_abi::Size;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
-use rustc_middle::middle::preempt::{BodyEffect, DeferralCauseKind, ReturnObligation};
+use rustc_middle::middle::preempt::{BodyEffect, DeferralCauseKind, DiagnosticCause};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{ConstValue, *};
-use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_middle::ty::{Instance, Ty, TyCtxt};
 use rustc_span::{Span, Spanned, sym};
 
 use super::analysis::{
@@ -43,14 +43,14 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
     let summary = rustc_middle::middle::preempt::lookup_codegen_summary(tcx, instance);
     let def_id = instance.def_id();
     if tcx.is_compiler_builtins(def_id.krate)
-        || summary.is_runtime_internal
-        || summary.is_boundary
+        || summary.is_runtime_internal()
+        || summary.is_boundary()
         || super::analysis::is_naked_fn(tcx, def_id)
         || rustc_middle::middle::preempt::has_preempt_uninstrumented_attr(tcx, def_id)
     {
         return None;
     }
-    if summary.is_section_protected_leaf
+    if summary.is_section_protected_leaf()
         && tcx.sess.opts.unstable_opts.preempt_diagnostics
             == rustc_session::config::PreemptDiagnostics::None
         && tcx.sess.opts.unstable_opts.preempt_summary_report.is_none()
@@ -59,7 +59,7 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
     }
     let mode = tcx.sess.opts.unstable_opts.preempt_mode;
     if summary.body_effect == BodyEffect::Preemptible
-        && summary.return_obligation == ReturnObligation::None
+        && !summary.has_any_return_obligation()
         && tcx.sess.opts.unstable_opts.preempt_diagnostics
             == rustc_session::config::PreemptDiagnostics::None
         && tcx.sess.opts.unstable_opts.preempt_summary_report.is_none()
@@ -103,7 +103,7 @@ pub(crate) fn preempt_instrumented_mir<'tcx>(
     let needs_sync_poll = has_safe_loop
         && (mode == rustc_session::config::PreemptMode::Sync || needs_hybrid_sync_fallback);
     if analysis.summary.body_effect == BodyEffect::Preemptible
-        && analysis.summary.return_obligation == ReturnObligation::None
+        && !analysis.summary.has_any_return_obligation()
         && analysis.poison_blocks.is_empty()
         && !needs_sync_poll
     {
@@ -142,22 +142,7 @@ fn has_direct_non_async_safe_op<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> b
         let rustc_middle::ty::Intrinsic::Rustc(name) = intrinsic.name else {
             return true;
         };
-        let text = name.as_str();
-        text.starts_with("atomic_cxchg")
-            || text.starts_with("atomic_xchg")
-            || text.starts_with("atomic_xadd")
-            || text.starts_with("atomic_xsub")
-            || text.starts_with("atomic_and")
-            || text.starts_with("atomic_or")
-            || text.starts_with("atomic_xor")
-            || text.starts_with("atomic_nand")
-            || text.starts_with("atomic_max")
-            || text.starts_with("atomic_min")
-            || text.starts_with("atomic_umax")
-            || text.starts_with("atomic_umin")
-            || text.starts_with("atomic_fence")
-            || text.starts_with("atomic_singlethreadfence")
-            || text.starts_with("volatile_")
+        super::intrinsics::is_non_async_safe_rustc_intrinsic(name.as_str())
     })
 }
 
@@ -166,14 +151,14 @@ pub(crate) fn instrument_body<'tcx>(
     body: &mut Body<'tcx>,
     result: &PreemptHazardAnalysisResult,
 ) {
-    if result.summary.is_section_protected_leaf
+    if result.summary.is_section_protected_leaf()
         && result.poison_blocks.is_empty()
         && !result.needs_indefinite_poison
     {
         return;
     }
     if body.tainted_by_errors.is_some()
-        || result.summary.is_runtime_internal
+        || result.summary.is_runtime_internal()
         || body.source.promoted.is_some()
     {
         return;
@@ -304,11 +289,35 @@ pub(crate) fn instrument_body<'tcx>(
 
     let active =
         needs_active_guard.then(|| body.local_decls.push(LocalDecl::new(tcx.types.bool, span)));
+    let state_ptr = has_any_deferred.then(|| {
+        body.local_decls.push(LocalDecl::new(Ty::new_imm_ptr(tcx, tcx.types.unit), span))
+    });
     let unit = body.local_decls.push(LocalDecl::new(tcx.types.unit, span));
     let mut start_stmts = Vec::new();
     if let Some(active) = active {
         start_stmts.push(Statement::new(source_info, StatementKind::StorageLive(active)));
         start_stmts.push(bool_assign(tcx, active, false, source_info));
+    }
+    if let Some(state_ptr) = state_ptr {
+        let ptr_ty = Ty::new_imm_ptr(tcx, tcx.types.unit);
+        start_stmts.push(Statement::new(source_info, StatementKind::StorageLive(state_ptr)));
+        start_stmts.push(Statement::new(
+            source_info,
+            StatementKind::Assign(Box::new((
+                Place::from(state_ptr),
+                Rvalue::Use(
+                    Operand::Constant(Box::new(ConstOperand {
+                        span,
+                        user_ty: None,
+                        const_: Const::Val(
+                            ConstValue::Scalar(Scalar::from_target_usize(0, &tcx)),
+                            ptr_ty,
+                        ),
+                    })),
+                    WithRetag::No,
+                ),
+            ))),
+        ));
     }
     start_stmts.push(Statement::new(source_info, StatementKind::StorageLive(unit)));
 
@@ -351,7 +360,8 @@ pub(crate) fn instrument_body<'tcx>(
             dst
         };
         let term = if entering {
-            let cause = deferred_causes[dst].unwrap_or(result.summary.primary_cause).as_u32();
+            let cause = deferred_causes[dst]
+                .map_or(result.summary.diagnostic_cause.as_u32(), DiagnosticCause::as_u32);
             let enter_span = deferred_spans[dst]
                 .unwrap_or_else(|| body.basic_blocks[dst].terminator.source_info.span);
             let enter_source_info = SourceInfo::outermost(enter_span);
@@ -360,7 +370,7 @@ pub(crate) fn instrument_body<'tcx>(
                 body,
                 items.enter.unwrap(),
                 vec![u32_argument(tcx, cause, enter_span)],
-                Place::from(unit),
+                Place::from(state_ptr.unwrap()),
                 active_block,
                 UnwindAction::Unreachable,
                 enter_source_info,
@@ -372,7 +382,10 @@ pub(crate) fn instrument_body<'tcx>(
                 tcx,
                 body,
                 items.exit.unwrap(),
-                Vec::new(),
+                vec![Spanned {
+                    node: Operand::Copy(Place::from(state_ptr.unwrap())),
+                    span: source_info.span,
+                }],
                 Place::from(unit),
                 active_block,
                 UnwindAction::Unreachable,
@@ -528,7 +541,7 @@ pub(crate) fn instrument_body<'tcx>(
                 body,
                 items.enter.unwrap(),
                 vec![u32_argument(tcx, DeferralCauseKind::UnwindCleanup.as_u32(), pad_span.span)],
-                Place::from(unit),
+                Place::from(state_ptr.unwrap()),
                 enter_target,
                 UnwindAction::Terminate(UnwindTerminateReason::InCleanup),
                 pad_span,
@@ -599,7 +612,8 @@ pub(crate) fn instrument_body<'tcx>(
         );
     }
     if deferred_blocks.contains(START_BLOCK) {
-        let cause = deferred_causes[START_BLOCK].unwrap_or(result.summary.primary_cause).as_u32();
+        let cause = deferred_causes[START_BLOCK]
+            .map_or(result.summary.diagnostic_cause.as_u32(), DiagnosticCause::as_u32);
         let enter_source_info = SourceInfo::outermost(start_enter_span);
         if let Some(active) = active {
             entry_target = add_block(
@@ -615,7 +629,7 @@ pub(crate) fn instrument_body<'tcx>(
             body,
             items.enter.unwrap(),
             vec![u32_argument(tcx, cause, start_enter_span)],
-            Place::from(unit),
+            Place::from(state_ptr.unwrap()),
             entry_target,
             UnwindAction::Unreachable,
             enter_source_info,
@@ -653,6 +667,7 @@ pub(crate) fn instrument_body<'tcx>(
                 bb,
                 active,
                 unit,
+                state_ptr.unwrap(),
                 items.exit.unwrap(),
                 cleanup,
                 counter,
@@ -662,6 +677,9 @@ pub(crate) fn instrument_body<'tcx>(
             let stmts = &mut body.basic_blocks.as_mut()[bb].statements;
             if let Some(active) = active {
                 stmts.push(Statement::new(term_info, StatementKind::StorageDead(active)));
+            }
+            if let Some(state_ptr) = state_ptr {
+                stmts.push(Statement::new(term_info, StatementKind::StorageDead(state_ptr)));
             }
             stmts.push(Statement::new(term_info, StatementKind::StorageDead(unit)));
             if let Some(counter) = counter {
@@ -678,7 +696,7 @@ fn coalesce_deferred_blocks(
     block_count: usize,
 ) -> (
     DenseBitSet<BasicBlock>,
-    IndexVec<BasicBlock, Option<DeferralCauseKind>>,
+    IndexVec<BasicBlock, Option<DiagnosticCause>>,
     IndexVec<BasicBlock, Option<Span>>,
 ) {
     let mut deferred = DenseBitSet::new_empty(block_count);
@@ -738,7 +756,7 @@ fn coalesce_deferred_blocks(
                 .find(|&successor| successor.index() < block_count && deferred.contains(successor))
                 .or_else(|| preds.iter().copied().find(|&pred| deferred.contains(pred)));
             if let Some(inherited) = inherited {
-                causes[bb] = causes[inherited].or(Some(result.summary.primary_cause));
+                causes[bb] = causes[inherited];
                 spans[bb] =
                     spans[inherited].or(Some(body.basic_blocks[bb].terminator.source_info.span));
             }
@@ -851,12 +869,16 @@ fn direct_terminal_exit<'tcx>(
     bb: BasicBlock,
     active: Option<Local>,
     unit: Local,
+    state_ptr: Local,
     exit: rustc_hir::def_id::DefId,
     cleanup: bool,
     counter: Option<Local>,
 ) {
     let old = body.basic_blocks[bb].terminator.clone();
-    let locals = [active, Some(unit), counter].into_iter().flatten().collect::<Vec<_>>();
+    let locals = [active, Some(state_ptr), Some(unit), counter]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
     let terminal = add_block(
         body,
         locals
@@ -872,7 +894,10 @@ fn direct_terminal_exit<'tcx>(
         tcx,
         body,
         exit,
-        Vec::new(),
+        vec![Spanned {
+            node: Operand::Copy(Place::from(state_ptr)),
+            span: old.source_info.span,
+        }],
         Place::from(unit),
         terminal,
         if cleanup {

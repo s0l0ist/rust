@@ -1240,6 +1240,12 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &[attr]);
     }
 
+    fn mark_fn_preempt_safe_leaf(&mut self, llfn: Value<'ll>) {
+        let safe = llvm::CreateAttrString(self.cx.llcx, "rust-preempt-safe");
+        let leaf = llvm::CreateAttrString(self.cx.llcx, "rust-preempt-safe-leaf");
+        attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &[safe, leaf]);
+    }
+
     fn mark_fn_preempt_section_leaf(&mut self, llfn: Value<'ll>) {
         unsafe {
             llvm::LLVMRustRemoveEnumAttributeAtIndex(

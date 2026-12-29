@@ -1702,6 +1702,7 @@ symbols! {
         preempt_compiler_enter,
         preempt_compiler_enter_fast,
         preempt_compiler_exit,
+        preempt_compiler_exit_with,
         preempt_compiler_poison,
         preempt_compiler_poll_point,
         preempt_defer_enter,

@@ -12,7 +12,7 @@ use crate::ty::{self, Ty, TyCtxt};
 /// Incremented whenever `PreemptSummary` layout or preemption incremental
 /// semantics change so local builds without a git commit hash cleanly
 /// invalidate stale `dep-graph.bin` caches when `-Zpreempt-mode` is enabled.
-pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 12;
+pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 13;
 
 pub fn instance_stable_key<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Fingerprint {
     tcx.with_stable_hashing_context(|mut hcx| {
@@ -33,6 +33,76 @@ pub fn lookup_codegen_summary<'tcx>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Decodable, Encodable, StableHash)]
+pub struct PreemptTyProps(u8);
+
+impl PreemptTyProps {
+    pub const EMPTY: Self = Self(0);
+    /// Type owns a `!Send` existential `dyn` trait object.
+    pub const OWNS_DYN: Self = Self(1 << 0);
+    /// Type contains a raw pointer, reference, `dyn`, `fn` pointer, or owning pointer container.
+    pub const CONTAINS_PTR_OR_REF: Self = Self(1 << 1);
+    /// Type contains a function pointer (`ty::FnPtr`), walking concrete ADT fields.
+    pub const CONTAINS_FN_PTR: Self = Self(1 << 2);
+    /// Bare `Arc`/`Rc`/`Weak`, or recursive `Option`/`Result`/`Poll` wrapping them with no
+    /// non-refcount `needs_drop` sibling payload.
+    pub const IS_REFCOUNT_WRAPPER: Self = Self(1 << 3);
+    /// Type contains a shared reference `&T` that does not implement `Send`.
+    pub const CONTAINS_NON_SEND_SHARED_REF: Self = Self(1 << 4);
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & 0x1f)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Decodable, Encodable, StableHash)]
+#[repr(u8)]
+pub enum FnRole {
+    #[default]
+    Normal = 0,
+    SectionLeaf = 1,
+    BoundaryTrampoline = 2,
+    RuntimeInternal = 3,
+}
+
+impl FnRole {
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) { self } else { other }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Decodable, Encodable, StableHash)]
 #[repr(u8)]
 pub enum BodyEffect {
     Preemptible = 0,
@@ -41,13 +111,79 @@ pub enum BodyEffect {
     RequiresCallerDeferral = 2,
 }
 
+impl BodyEffect {
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) { self } else { other }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Decodable, Encodable, StableHash)]
-pub enum ReturnObligation {
-    #[default]
-    None,
-    TiedToReturn,
-    TiedToArgs(u64),
-    Poison,
+pub struct SummaryFlags(u32);
+
+impl SummaryFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const RETURNS_GUARD: Self = Self(1 << 0);
+    pub const RETURNS_TLS_ORIGIN: Self = Self(1 << 1);
+    pub const RETURNS_THREAD_ID: Self = Self(1 << 2);
+    pub const RETURNS_UNKNOWN_RAW: Self = Self(1 << 3);
+    pub const RETURNS_TLS_VALUE: Self = Self(1 << 4);
+    pub const SELF_EMITS_POISON: Self = Self(1 << 5);
+    pub const CALLER_MUST_POISON: Self = Self(1 << 6);
+    pub const HAS_UNRELEASED_ACQUIRE: Self = Self(1 << 7);
+    pub const HAS_UNACQUIRED_RELEASE: Self = Self(1 << 8);
+    pub const EXPOSES_ARG_ADDR: Self = Self(1 << 9);
+    pub const RETURNS_ARG_ADDR: Self = Self(1 << 10);
+    pub const ESCAPES_ARG_TO_GLOBAL: Self = Self(1 << 11);
+    pub const STORES_ARG_TO_UPVAR: Self = Self(1 << 12);
+    pub const HAS_LOOP_OR_OPAQUE_CALL: Self = Self(1 << 13);
+
+    const ALL_BITS: u32 = (1 << 14) - 1;
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL_BITS)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Decodable, Encodable, StableHash)]
@@ -96,46 +232,90 @@ impl DeferralCauseKind {
     }
 }
 
+/// Opaque diagnostic-only cause label attached to a `PreemptSummary`.
+/// Exposes only formatting and numeric IDs so soundness logic cannot branch on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Decodable, Encodable, StableHash)]
+pub struct DiagnosticCause(DeferralCauseKind);
+
+impl DiagnosticCause {
+    #[inline]
+    pub const fn new(kind: DeferralCauseKind) -> Self {
+        Self(kind)
+    }
+
+    #[inline]
+    pub const fn unknown() -> Self {
+        Self(DeferralCauseKind::Unknown)
+    }
+
+    #[inline]
+    pub const fn is_unknown(self) -> bool {
+        (self.0 as u32) == (DeferralCauseKind::Unknown as u32)
+    }
+
+    #[inline]
+    pub const fn as_u32(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        self.0.label()
+    }
+
+    /// Associative, commutative, idempotent diagnostic merge with `Unknown` as identity.
+    #[inline]
+    pub const fn merge(self, other: Self) -> Self {
+        if self.is_unknown() {
+            other
+        } else if other.is_unknown() {
+            self
+        } else if self.as_u32() >= other.as_u32() {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+impl From<DeferralCauseKind> for DiagnosticCause {
+    #[inline]
+    fn from(kind: DeferralCauseKind) -> Self {
+        Self(kind)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndirectShimDecision {
+    None,
+    DeferOnly,
+    Poison,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Decodable, Encodable, StableHash)]
 pub struct PreemptSummary {
+    pub role: FnRole,
     pub body_effect: BodyEffect,
-    pub return_obligation: ReturnObligation,
-    pub primary_cause: DeferralCauseKind,
-    pub is_runtime_internal: bool,
-    pub is_boundary: bool,
-    pub has_sync_acquire: bool,
-    pub has_sync_release: bool,
-    pub arg_to_ret_mask: u64,
-    pub exposes_arg_addr: bool,
-    pub returns_arg_addr: bool,
-    pub escapes_arg_to_global: bool,
-    pub returns_unknown_raw: bool,
-    pub stores_arg_to_upvar: bool,
+    pub flags: SummaryFlags,
+    pub guard_args_mask: u64,
+    pub tls_args_mask: u64,
     pub unknown_raw_args_mask: u64,
-    pub returns_tls_value: bool,
-    pub is_section_protected_leaf: bool,
+    pub arg_to_ret_mask: u64,
+    pub diagnostic_cause: DiagnosticCause,
 }
 
 impl PreemptSummary {
     #[inline]
     pub const fn preemptible() -> Self {
         Self {
+            role: FnRole::Normal,
             body_effect: BodyEffect::Preemptible,
-            return_obligation: ReturnObligation::None,
-            primary_cause: DeferralCauseKind::Unknown,
-            is_runtime_internal: false,
-            is_boundary: false,
-            has_sync_acquire: false,
-            has_sync_release: false,
-            arg_to_ret_mask: 0,
-            exposes_arg_addr: false,
-            returns_arg_addr: false,
-            escapes_arg_to_global: false,
-            returns_unknown_raw: false,
-            stores_arg_to_upvar: false,
+            flags: SummaryFlags::EMPTY,
+            guard_args_mask: 0,
+            tls_args_mask: 0,
             unknown_raw_args_mask: 0,
-            returns_tls_value: false,
-            is_section_protected_leaf: false,
+            arg_to_ret_mask: 0,
+            diagnostic_cause: DiagnosticCause::unknown(),
         }
     }
 
@@ -143,7 +323,7 @@ impl PreemptSummary {
     pub const fn self_contained(cause: DeferralCauseKind) -> Self {
         Self {
             body_effect: BodyEffect::SelfContainedDeferred,
-            primary_cause: cause,
+            diagnostic_cause: DiagnosticCause::new(cause),
             ..Self::preemptible()
         }
     }
@@ -152,7 +332,7 @@ impl PreemptSummary {
     pub const fn requires_caller(cause: DeferralCauseKind) -> Self {
         Self {
             body_effect: BodyEffect::RequiresCallerDeferral,
-            primary_cause: cause,
+            diagnostic_cause: DiagnosticCause::new(cause),
             ..Self::preemptible()
         }
     }
@@ -160,31 +340,108 @@ impl PreemptSummary {
     #[inline]
     pub const fn runtime_internal() -> Self {
         Self {
-            is_runtime_internal: true,
+            role: FnRole::RuntimeInternal,
             ..Self::requires_caller(DeferralCauseKind::Unknown)
         }
     }
 
     #[inline]
-    pub const fn is_preemptible(self) -> bool {
-        matches!(self.body_effect, BodyEffect::Preemptible)
-            && matches!(self.return_obligation, ReturnObligation::None)
-            && !self.is_runtime_internal
-            && !self.is_boundary
+    pub const fn boundary() -> Self {
+        Self {
+            role: FnRole::BoundaryTrampoline,
+            ..Self::preemptible()
+        }
     }
 
-    /// Returns `true` when this summary only reports `ReturnObligation::Poison`
-    /// and the target function is self-instrumented, meaning it already emits
-    /// `preempt_defer_poison()` dynamically on its originating basic block.
     #[inline]
-    pub fn self_emits_poison(self, tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-        self.return_obligation == ReturnObligation::Poison
-            && self.body_effect != BodyEffect::RequiresCallerDeferral
-            && !self.is_runtime_internal
-            && !self.is_boundary
-            && preempt_root_kind(tcx, def_id).is_none()
-            && !tcx.is_foreign_item(def_id)
-            && !has_preempt_uninstrumented_attr(tcx, def_id)
+    pub const fn is_runtime_internal(self) -> bool {
+        matches!(self.role, FnRole::RuntimeInternal)
+    }
+
+    #[inline]
+    pub const fn is_boundary(self) -> bool {
+        matches!(self.role, FnRole::BoundaryTrampoline)
+    }
+
+    #[inline]
+    pub const fn is_section_protected_leaf(self) -> bool {
+        matches!(self.role, FnRole::SectionLeaf)
+    }
+
+    #[inline]
+    pub const fn has_any_return_obligation(self) -> bool {
+        self.flags.intersects(SummaryFlags::from_bits_truncate(
+            SummaryFlags::RETURNS_GUARD.bits()
+                | SummaryFlags::RETURNS_TLS_ORIGIN.bits()
+                | SummaryFlags::RETURNS_THREAD_ID.bits()
+                | SummaryFlags::SELF_EMITS_POISON.bits()
+                | SummaryFlags::CALLER_MUST_POISON.bits(),
+        )) || self.guard_args_mask != 0
+            || self.tls_args_mask != 0
+    }
+
+    #[inline]
+    pub const fn is_preemptible(self) -> bool {
+        matches!(self.role, FnRole::Normal)
+            && matches!(self.body_effect, BodyEffect::Preemptible)
+            && !self.has_any_return_obligation()
+    }
+
+    /// Pure associative, commutative, idempotent join on the product summary lattice.
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        Self {
+            role: self.role.join(other.role),
+            body_effect: self.body_effect.join(other.body_effect),
+            flags: self.flags.union(other.flags),
+            guard_args_mask: self.guard_args_mask | other.guard_args_mask,
+            tls_args_mask: self.tls_args_mask | other.tls_args_mask,
+            unknown_raw_args_mask: self.unknown_raw_args_mask | other.unknown_raw_args_mask,
+            arg_to_ret_mask: self.arg_to_ret_mask | other.arg_to_ret_mask,
+            diagnostic_cause: self.diagnostic_cause.merge(other.diagnostic_cause),
+        }
+    }
+
+    /// Unified callee-side indirect shim decision derived strictly from orthogonal flags.
+    /// `RETURNS_UNKNOWN_RAW` is handled by callers at indirect call sites, and
+    /// `SELF_EMITS_POISON` alone never suppresses `RETURNS_GUARD`/`RETURNS_TLS_ORIGIN`/arg masks.
+    #[inline]
+    pub const fn indirect_shim_decision(self, output_is_guard_free: bool) -> IndirectShimDecision {
+        if matches!(self.role, FnRole::RuntimeInternal | FnRole::BoundaryTrampoline) {
+            return IndirectShimDecision::None;
+        }
+        let needs_poison = self.flags.contains(SummaryFlags::CALLER_MUST_POISON)
+            || self.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN)
+            || ((self.flags.contains(SummaryFlags::RETURNS_GUARD)
+                || self.flags.contains(SummaryFlags::RETURNS_THREAD_ID))
+                && output_is_guard_free)
+            || self.guard_args_mask != 0
+            || self.tls_args_mask != 0;
+        if needs_poison {
+            IndirectShimDecision::Poison
+        } else if matches!(self.body_effect, BodyEffect::RequiresCallerDeferral) {
+            IndirectShimDecision::DeferOnly
+        } else {
+            IndirectShimDecision::None
+        }
+    }
+
+    /// Diagnostic/JSONL compatibility summary string for external tooling and audit tests.
+    pub fn report_obligation_label(self) -> String {
+        if self.flags.contains(SummaryFlags::CALLER_MUST_POISON)
+            || self.flags.contains(SummaryFlags::SELF_EMITS_POISON)
+        {
+            "Poison".to_owned()
+        } else if self.flags.contains(SummaryFlags::RETURNS_GUARD)
+            || self.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN)
+            || self.flags.contains(SummaryFlags::RETURNS_THREAD_ID)
+        {
+            "TiedToReturn".to_owned()
+        } else if (self.guard_args_mask | self.tls_args_mask) != 0 {
+            format!("TiedToArgs({})", self.guard_args_mask | self.tls_args_mask)
+        } else {
+            "None".to_owned()
+        }
     }
 }
 
@@ -267,6 +524,7 @@ pub fn compute_preempt_def_attrs(tcx: TyCtxt<'_>, def_id: DefId) -> usize {
                         | sym::preempt_compiler_enter
                         | sym::preempt_compiler_enter_fast
                         | sym::preempt_compiler_exit
+                        | sym::preempt_compiler_exit_with
                         | sym::preempt_compiler_poison
                         | sym::preempt_compiler_poll_point
                 )
@@ -358,11 +616,7 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
     }
     let make_reason = |target: ty::Instance<'tcx>| {
         let summary = tcx.preempt_mono_summary(target);
-        let self_emitted_poison = summary.self_emits_poison(tcx, target.def_id());
-        let required = summary.body_effect == BodyEffect::RequiresCallerDeferral
-            || (summary.return_obligation != ReturnObligation::None && !self_emitted_poison)
-            || summary.returns_unknown_raw;
-        if !required || summary.is_runtime_internal || summary.is_boundary {
+        if summary.is_runtime_internal() || summary.is_boundary() {
             return None;
         }
         let def_id = target.def_id();
@@ -391,15 +645,19 @@ pub fn wrap_indirect_preempt_instance<'tcx>(
             }
             _ => None,
         };
-        let ret_is_guard = output_ty.is_some_and(|ty| !ty.is_preempt_guard_free(tcx, env));
-        let poison = (summary.return_obligation == ReturnObligation::Poison
-            && !self_emitted_poison)
-            || (summary.return_obligation == ReturnObligation::TiedToReturn && !ret_is_guard)
-            || summary.returns_unknown_raw;
-        Some(ty::ReifyReason::PreemptIndirect {
-            poison,
-            track_caller: target.def.requires_caller_location(tcx),
-        })
+        let output_is_guard_free =
+            output_ty.is_none_or(|ty| ty.is_preempt_guard_free(tcx, env));
+        match summary.indirect_shim_decision(output_is_guard_free) {
+            IndirectShimDecision::None => None,
+            IndirectShimDecision::DeferOnly => Some(ty::ReifyReason::PreemptIndirect {
+                poison: false,
+                track_caller: target.def.requires_caller_location(tcx),
+            }),
+            IndirectShimDecision::Poison => Some(ty::ReifyReason::PreemptIndirect {
+                poison: true,
+                track_caller: target.def.requires_caller_location(tcx),
+            }),
+        }
     };
     match instance.def {
         ty::InstanceKind::Item(def_id)

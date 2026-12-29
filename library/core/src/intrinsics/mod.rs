@@ -263,7 +263,7 @@ pub const unsafe fn atomic_store_singlethread<T, const ORD: AtomicOrdering>(dst:
 #[rustc_nounwind]
 #[rustc_diagnostic_item = "preempt_defer_enter"]
 #[unstable(feature = "core_intrinsics", issue = "none")]
-pub const unsafe fn preempt_defer_enter(cause_id: u32);
+pub const unsafe fn preempt_defer_enter(cause_id: u32) -> *const ();
 
 /// Exits a compiler-generated preemption deferral section.
 #[doc(hidden)]
@@ -271,7 +271,7 @@ pub const unsafe fn preempt_defer_enter(cause_id: u32);
 #[rustc_nounwind]
 #[rustc_diagnostic_item = "preempt_defer_exit"]
 #[unstable(feature = "core_intrinsics", issue = "none")]
-pub const unsafe fn preempt_defer_exit();
+pub const unsafe fn preempt_defer_exit(state: *const ());
 
 /// Keeps preemption deferred until the next runtime poll boundary.
 #[doc(hidden)]

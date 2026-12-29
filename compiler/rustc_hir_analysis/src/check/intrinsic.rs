@@ -846,9 +846,19 @@ pub(crate) fn check_intrinsic_type(
         | sym::atomic_xor => (2, 1, vec![Ty::new_mut_ptr(tcx, param(0)), param(1)], param(0)),
         sym::atomic_fence | sym::atomic_singlethreadfence => (0, 1, Vec::new(), tcx.types.unit),
 
-        sym::preempt_defer_enter => (0, 0, vec![tcx.types.u32], tcx.types.unit),
-        sym::preempt_defer_exit
-        | sym::preempt_defer_poison
+        sym::preempt_defer_enter => (
+            0,
+            0,
+            vec![tcx.types.u32],
+            Ty::new_imm_ptr(tcx, tcx.types.unit),
+        ),
+        sym::preempt_defer_exit => (
+            0,
+            0,
+            vec![Ty::new_imm_ptr(tcx, tcx.types.unit)],
+            tcx.types.unit,
+        ),
+        sym::preempt_defer_poison
         | sym::preempt_safepoint_poll
         | sym::preempt_region_safe => (0, 0, Vec::new(), tcx.types.unit),
 

@@ -85,13 +85,13 @@ pub fn sharded_write_guard(
 // and holds deferral across `sharded_write_guard`, `push_one`, and `rwlock_release_write_hook`.
 // CHECK-LABEL: define{{.*}}@caller_uses_sharded_guard(
 // CHECK-NOT: section "{{.*}}preempt_safe"
-// CHECK: call void @{{.*}}compiler_enter_fast{{.*}}()
+// CHECK: {{(tail )?}}call {{.*}}ptr @{{.*}}compiler_enter_fast{{.*}}()
 // CHECK-NOT: compiler_exit
 // CHECK: {{call|invoke}}{{.*}}@sharded_write_guard(
 // CHECK: {{call|invoke}}{{.*}}push_one(
 // CHECK-NOT: compiler_exit
 // CHECK: call void @{{(rwlock_release_write_hook|raw_mutex_unlock_hook)}}(
-// CHECK: call void @{{.*}}compiler_exit{{.*}}()
+// CHECK: {{(tail )?}}call void @{{.*}}compiler_exit_with{{.*}}(ptr {{.*}})
 // CHECK: ret void
 #[no_mangle]
 pub fn caller_uses_sharded_guard(
@@ -161,11 +161,11 @@ fn push_one(values: &mut Vec<u64>, value: u64) {
 
 // CHECK-LABEL: define{{.*}}@inlined_mutex_push_then_drop(
 // CHECK-NOT: section "{{.*}}preempt_safe"
-// CHECK: call void @{{.*}}compiler_enter_fast{{.*}}()
+// CHECK: {{(tail )?}}call {{.*}}ptr @{{.*}}compiler_enter_fast{{.*}}()
 // CHECK: {{call|invoke}}{{.*}}push_one(
 // CHECK-NOT: compiler_exit
 // CHECK: call void @raw_mutex_unlock_hook
-// CHECK: call void @{{.*}}compiler_exit{{.*}}()
+// CHECK: {{(tail )?}}call void @{{.*}}compiler_exit_with{{.*}}(ptr {{.*}})
 // CHECK: ret
 #[no_mangle]
 pub fn inlined_mutex_push_then_drop(lock: &MyMutex<Vec<u64>>, value: u64) {
@@ -176,9 +176,9 @@ pub fn inlined_mutex_push_then_drop(lock: &MyMutex<Vec<u64>>, value: u64) {
 
 // CHECK-LABEL: define{{.*}}@nested_inlined_mutex_push(
 // CHECK-NOT: section "{{.*}}preempt_safe"
-// CHECK: call void @{{.*}}compiler_enter_fast{{.*}}()
+// CHECK: {{(tail )?}}call {{.*}}ptr @{{.*}}compiler_enter_fast{{.*}}()
 // CHECK-COUNT-2: call void @raw_mutex_unlock_hook
-// CHECK: call void @{{.*}}compiler_exit{{.*}}()
+// CHECK: {{(tail )?}}call void @{{.*}}compiler_exit_with{{.*}}(ptr {{.*}})
 // CHECK: ret
 #[no_mangle]
 pub fn nested_inlined_mutex_push(

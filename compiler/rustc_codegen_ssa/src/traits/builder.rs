@@ -421,6 +421,10 @@ pub trait BuilderMethods<'a, 'tcx>:
     /// Marks `llfn` as proven safe for asynchronous preemption.
     fn mark_fn_preempt_safe(&mut self, _llfn: Self::Function) {}
 
+    /// Marks `llfn` as a loop-free pure leaf proven safe for asynchronous preemption
+    /// and safe to inline into non-safe callers.
+    fn mark_fn_preempt_safe_leaf(&mut self, _llfn: Self::Function) {}
+
     /// Marks `llfn` as a section-protected non-preemptible leaf (kept out-of-line in the
     /// default text section without runtime enter/exit guards).
     fn mark_fn_preempt_section_leaf(&mut self, _llfn: Self::Function) {}

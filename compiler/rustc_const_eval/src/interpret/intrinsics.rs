@@ -564,8 +564,10 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 // These just return their argument
                 self.copy_op(&args[0], dest)?;
             }
-            sym::preempt_defer_enter
-            | sym::preempt_defer_exit
+            sym::preempt_defer_enter => {
+                self.write_scalar(Scalar::from_target_usize(0, self), dest)?;
+            }
+            sym::preempt_defer_exit
             | sym::preempt_defer_poison
             | sym::preempt_safepoint_poll
             | sym::preempt_region_safe => {

@@ -3,7 +3,7 @@ use std::io::Write;
 use std::sync::Mutex;
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::middle::preempt::PreemptSummary;
+use rustc_middle::middle::preempt::{PreemptSummary, SummaryFlags};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_session::config::PreemptDiagnostics;
@@ -40,19 +40,20 @@ pub(crate) fn record_preempt_summary_report(
     };
     let def_path = with_no_trimmed_paths!(tcx.def_path_str(def_id));
     let line = format!(
-        "{{\"crate\":{},\"def_path\":{},\"body_effect\":{},\"return_obligation\":{},\"primary_cause\":{},\"is_runtime_internal\":{},\"is_boundary\":{},\"has_sync_acquire\":{},\"returns_unknown_raw\":{},\"unknown_raw_args_mask\":{},\"is_section_protected_leaf\":{},\"self_emits_poison\":{}}}\n",
+        "{{\"crate\":{},\"def_path\":{},\"body_effect\":{},\"return_obligation\":{},\"primary_cause\":{},\"is_runtime_internal\":{},\"is_boundary\":{},\"has_sync_acquire\":{},\"returns_unknown_raw\":{},\"unknown_raw_args_mask\":{},\"is_section_protected_leaf\":{},\"self_emits_poison\":{},\"flags\":{}}}\n",
         json_string(tcx.crate_name(def_id.krate).as_str()),
         json_string(&def_path),
         json_string(&format!("{:?}", summary.body_effect)),
-        json_string(&format!("{:?}", summary.return_obligation)),
-        json_string(summary.primary_cause.label()),
-        summary.is_runtime_internal,
-        summary.is_boundary,
-        summary.has_sync_acquire,
-        summary.returns_unknown_raw,
+        json_string(&summary.report_obligation_label()),
+        json_string(summary.diagnostic_cause.label()),
+        summary.is_runtime_internal(),
+        summary.is_boundary(),
+        summary.flags.contains(SummaryFlags::HAS_UNRELEASED_ACQUIRE),
+        summary.flags.contains(SummaryFlags::RETURNS_UNKNOWN_RAW),
         summary.unknown_raw_args_mask,
-        summary.is_section_protected_leaf,
-        summary.self_emits_poison(tcx, def_id),
+        summary.is_section_protected_leaf(),
+        summary.flags.contains(SummaryFlags::SELF_EMITS_POISON),
+        summary.flags.bits(),
     );
     let _guard = REPORT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let result = (|| {
@@ -76,10 +77,10 @@ pub(crate) fn emit_preempt_diagnostics(
         return;
     }
     let mut message = format!(
-        "preemption summary: body_effect={:?}; return_obligation={:?}; cause={}",
+        "preemption summary: body_effect={:?}; return_obligation={}; cause={}",
         summary.body_effect,
-        summary.return_obligation,
-        summary.primary_cause.label(),
+        summary.report_obligation_label(),
+        summary.diagnostic_cause.label(),
     );
     if verbosity == PreemptDiagnostics::Detailed {
         let deferred = result.block_deferred_on_entry.iter().filter(|v| **v).count();

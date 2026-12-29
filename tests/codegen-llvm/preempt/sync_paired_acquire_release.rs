@@ -16,8 +16,8 @@ pub struct DisjointMetrics {
 // and must stay out of `__preempt_safe` with compiler deferral guards.
 // CHECK-LABEL: define{{.*}}mpmc{{.*}}list{{.*}}Channel{{.*}}4send
 // CHECK-NOT: section "{{.*}}preempt_safe
-// CHECK: call void @{{.*}}compiler_enter_fast{{.*}}()
-// CHECK: call void @{{.*}}compiler_exit{{.*}}()
+// CHECK: [[STATE:%.*]] = {{(tail )?}}call {{.*}}ptr @{{.*}}compiler_enter_fast{{.*}}()
+// CHECK: {{(tail )?}}call void @{{.*}}compiler_exit_with{{.*}}(ptr {{.*}}[[STATE]])
 // CHECK: ret
 #[no_mangle]
 pub fn send_on_list_channel(tx: &mpsc::Sender<u64>, value: u64) -> Result<(), mpsc::SendError<u64>> {
@@ -26,10 +26,10 @@ pub fn send_on_list_channel(tx: &mpsc::Sender<u64>, value: u64) -> Result<(), mp
 
 // `Arc::is_unique` acquires `weak = usize::MAX` via CAS and releases `weak = 1`;
 // it must stay out of `__preempt_safe` and wrap the critical section in deferral guards.
-// CHECK-LABEL: define{{.*}}@probe_arc_get_mut(
+// CHECK-LABEL: define{{.*}}Arc{{.*}}9is_unique
 // CHECK-NOT: section "{{.*}}preempt_safe
-// CHECK: call void @{{.*}}compiler_enter_fast{{.*}}()
-// CHECK: call void @{{.*}}compiler_exit{{.*}}()
+// CHECK: [[STATE:%.*]] = {{(tail )?}}call {{.*}}ptr @{{.*}}compiler_enter_fast{{.*}}()
+// CHECK: {{(tail )?}}call void @{{.*}}compiler_exit_with{{.*}}(ptr {{.*}}[[STATE]])
 // CHECK: ret
 #[no_mangle]
 pub fn probe_arc_get_mut(arc: &mut Arc<u64>) -> bool {

@@ -566,12 +566,14 @@ mod imp {
     }
 
     #[inline(always)]
-    pub(super) fn enter_fast() {
-        let d = DEFER_STATE.depth.load(Ordering::Relaxed);
+    pub(super) fn enter_fast() -> *const DeferState {
+        let state = &DEFER_STATE;
+        let d = state.depth.load(Ordering::Relaxed);
         let count = d & super::DEPTH_MASK;
         let next = (d & super::POISON_BIT) | count.saturating_add(1).min(super::DEPTH_MASK);
-        DEFER_STATE.depth.store(next, Ordering::Relaxed);
+        state.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
+        state as *const DeferState
     }
 
     #[cold]
@@ -590,15 +592,17 @@ mod imp {
     }
 
     #[inline(always)]
-    pub(super) fn enter_with_cause(cause_id: u32) {
-        let d = DEFER_STATE.depth.load(Ordering::Relaxed);
+    pub(super) fn enter_with_cause(cause_id: u32) -> *const DeferState {
+        let state = &DEFER_STATE;
+        let d = state.depth.load(Ordering::Relaxed);
         let count = d & super::DEPTH_MASK;
         let next = (d & super::POISON_BIT) | count.saturating_add(1).min(super::DEPTH_MASK);
-        DEFER_STATE.depth.store(next, Ordering::Relaxed);
+        state.depth.store(next, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
         if d == 0 {
             record_enter_cause(cause_id);
         }
+        state as *const DeferState
     }
 
     #[inline(always)]
@@ -630,6 +634,21 @@ mod imp {
 
     #[inline(always)]
     pub(super) fn compiler_exit() {
+        compiler_exit_state(&DEFER_STATE);
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn compiler_exit_with(state: *const DeferState) {
+        if crate::intrinsics::unlikely(state.is_null()) {
+            compiler_exit_null();
+            return;
+        }
+        compiler_exit_state(unsafe { &*state });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compiler_exit_null() {
         compiler_exit_state(&DEFER_STATE);
     }
 
@@ -764,11 +783,13 @@ mod imp {
     pub(super) fn enter() {}
 
     #[inline(always)]
-    pub(super) fn enter_with_cause(_cause_id: u32) {}
+    pub(super) fn enter_with_cause(_cause_id: u32) -> *const DeferState {
+        crate::ptr::null()
+    }
 
     #[inline(always)]
-    pub(super) fn enter_fast() {
-        enter_with_cause(0);
+    pub(super) fn enter_fast() -> *const DeferState {
+        crate::ptr::null()
     }
 
     #[inline(always)]
@@ -776,6 +797,9 @@ mod imp {
 
     #[inline(always)]
     pub(super) fn compiler_exit() {}
+
+    #[inline(always)]
+    pub(super) unsafe fn compiler_exit_with(_state: *const DeferState) {}
 
     #[inline(always)]
     pub(super) fn depth() -> usize {
@@ -868,8 +892,8 @@ pub const fn enter() {
 #[rustc_diagnostic_item = "preempt_compiler_enter"]
 #[cfg_attr(preempt_compiler, inline(never))]
 #[cfg_attr(not(preempt_compiler), inline(always))]
-pub fn compiler_enter(cause_id: u32) {
-    imp::enter_with_cause(cause_id);
+pub fn compiler_enter(cause_id: u32) -> *const DeferState {
+    imp::enter_with_cause(cause_id)
 }
 
 /// Enters a compiler-inserted deferral section without recording a cause ID.
@@ -878,8 +902,8 @@ pub fn compiler_enter(cause_id: u32) {
 #[rustc_diagnostic_item = "preempt_compiler_enter_fast"]
 #[cfg_attr(preempt_compiler, inline(never))]
 #[cfg_attr(not(preempt_compiler), inline(always))]
-pub fn compiler_enter_fast() {
-    imp::enter_fast();
+pub fn compiler_enter_fast() -> *const DeferState {
+    imp::enter_fast()
 }
 
 /// Exits a compiler-inserted deferral section.
@@ -890,6 +914,16 @@ pub fn compiler_enter_fast() {
 #[cfg_attr(not(preempt_compiler), inline(always))]
 pub fn compiler_exit() {
     imp::compiler_exit();
+}
+
+/// Exits a compiler-inserted deferral section using its state token.
+#[doc(hidden)]
+#[unstable(feature = "preempt", issue = "none")]
+#[rustc_diagnostic_item = "preempt_compiler_exit_with"]
+#[cfg_attr(preempt_compiler, inline(never))]
+#[cfg_attr(not(preempt_compiler), inline(always))]
+pub unsafe fn compiler_exit_with(state: *const DeferState) {
+    unsafe { imp::compiler_exit_with(state) };
 }
 
 /// Poisons the current deferral depth until a runtime poll boundary clears it.

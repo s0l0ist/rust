@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use rustc_middle::middle::preempt::is_preempt_runtime_attr;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::sym;
@@ -19,6 +20,41 @@ struct BalanceState {
 impl BalanceState {
     const ZERO: Self = Self { depth: DepthState::Known(0), poisoned: false };
 
+    fn enter(self) -> Self {
+        Self {
+            depth: match self.depth {
+                DepthState::Known(d) => DepthState::Known(d.saturating_add(1)),
+                DepthState::Unknown => DepthState::Unknown,
+            },
+            poisoned: self.poisoned,
+        }
+    }
+
+    fn exit(self) -> Result<Self, ()> {
+        let depth = match self.depth {
+            DepthState::Known(0) => return Err(()),
+            DepthState::Known(d) => DepthState::Known(d - 1),
+            DepthState::Unknown => DepthState::Unknown,
+        };
+        Ok(Self { depth, poisoned: self.poisoned })
+    }
+
+    fn poison(self) -> Self {
+        Self { poisoned: true, ..self }
+    }
+
+    fn can_poll(self) -> bool {
+        self.depth == DepthState::Known(0)
+    }
+
+    fn protects_uninterruptible_operation(self) -> bool {
+        matches!(self.depth, DepthState::Known(depth) if depth > 0) || self.poisoned
+    }
+
+    fn has_unbalanced_exit(self) -> bool {
+        matches!(self.depth, DepthState::Known(depth) if depth > 0) && !self.poisoned
+    }
+
     fn merge(self, other: Self) -> Self {
         Self {
             depth: if self.depth == other.depth { self.depth } else { DepthState::Unknown },
@@ -30,7 +66,7 @@ impl BalanceState {
 #[derive(Clone, Copy)]
 struct RuntimeItems {
     enters: [Option<rustc_hir::def_id::DefId>; 3],
-    exits: [Option<rustc_hir::def_id::DefId>; 2],
+    exits: [Option<rustc_hir::def_id::DefId>; 3],
     poisons: [Option<rustc_hir::def_id::DefId>; 2],
     polls: [Option<rustc_hir::def_id::DefId>; 2],
 }
@@ -46,6 +82,7 @@ impl RuntimeItems {
             exits: [
                 tcx.get_diagnostic_item(sym::preempt_defer_exit),
                 tcx.get_diagnostic_item(sym::preempt_compiler_exit),
+                tcx.get_diagnostic_item(sym::preempt_compiler_exit_with),
             ],
             poisons: [
                 tcx.get_diagnostic_item(sym::preempt_defer_poison),
@@ -71,8 +108,7 @@ pub(crate) fn verify_post_opt<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
     for (_, block) in body.basic_blocks.iter_enumerated() {
         let term = &block.terminator;
         let called = direct_callee(tcx, body, term);
-        if block.is_cleanup
-            && called.is_some_and(|id| RuntimeItems::matches(&items.polls, id))
+        if block.is_cleanup && called.is_some_and(|id| RuntimeItems::matches(&items.polls, id))
         {
             tcx.dcx().span_delayed_bug(term.source_info.span, "preemption poll appears in a cleanup block");
         }
@@ -91,35 +127,36 @@ pub(crate) fn verify_post_opt<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
 
         if let Some(def_id) = called {
             if RuntimeItems::matches(&items.enters, def_id) {
-                state.depth = match state.depth {
-                    DepthState::Known(d) => DepthState::Known(d.saturating_add(1)),
-                    DepthState::Unknown => DepthState::Unknown,
-                };
+                state = state.enter();
             } else if RuntimeItems::matches(&items.exits, def_id) {
-                state.depth = match state.depth {
-                    DepthState::Known(0) => {
+                state = match state.exit() {
+                    Ok(state) => state,
+                    Err(()) => {
                         tcx.dcx().span_delayed_bug(
                             term.source_info.span,
                             "preemption deferral exit has no matching enter",
                         );
-                        DepthState::Known(0)
+                        state
                     }
-                    DepthState::Known(d) => DepthState::Known(d - 1),
-                    DepthState::Unknown => DepthState::Unknown,
                 };
             } else if RuntimeItems::matches(&items.poisons, def_id) {
-                state.poisoned = true;
+                state = state.poison();
             }
         }
 
         if called.is_some_and(|id| RuntimeItems::matches(&items.polls, id))
-            && (block.is_cleanup || state.depth != DepthState::Known(0))
+            && (block.is_cleanup || !state.can_poll())
         {
-            tcx.dcx().span_delayed_bug(term.source_info.span, "preemption poll appears while deferral is active");
+            tcx.dcx().span_delayed_bug(
+                term.source_info.span,
+                "preemption poll appears while deferral is active",
+            );
         }
-        if (matches!(term.kind, TerminatorKind::InlineAsm { .. })
-            || is_foreign_call(tcx, body, term))
-            && !matches!(state.depth, DepthState::Known(depth) if depth > 0)
+        let is_inline_asm = matches!(term.kind, TerminatorKind::InlineAsm { .. });
+        let is_unprotected_foreign_call = is_foreign_call(tcx, body, term)
+            && !is_exempt_foreign_call(tcx, body, term);
+        if ((is_inline_asm && !block.is_cleanup) || is_unprotected_foreign_call)
+            && !state.protects_uninterruptible_operation()
         {
             tcx.dcx().span_delayed_bug(term.source_info.span, "unsafe call is outside a preemption deferral region");
         }
@@ -197,7 +234,7 @@ pub(crate) fn verify_post_opt<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
             | TerminatorKind::UnwindResume
             | TerminatorKind::TailCall { .. }
             | TerminatorKind::CoroutineDrop
-                if matches!(state.depth, DepthState::Known(d) if d > 0) && !state.poisoned =>
+                if state.has_unbalanced_exit() =>
             {
                 tcx.dcx().span_delayed_bug(
                     term.source_info.span,
@@ -206,10 +243,7 @@ pub(crate) fn verify_post_opt<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
             }
             _ => {}
         }
-        if matches!(state.depth, DepthState::Known(d) if d > 0)
-            && !state.poisoned
-            && term.unwind() == Some(&UnwindAction::Continue)
-        {
+        if state.has_unbalanced_exit() && term.unwind() == Some(&UnwindAction::Continue) {
             tcx.dcx().span_delayed_bug(
                 term.source_info.span,
                 "preemption deferral remains active across unwind continue edge",
@@ -261,5 +295,61 @@ fn is_foreign_call<'tcx>(
         ty::FnDef(def_id, _) => tcx.is_foreign_item(def_id),
         ty::FnPtr(..) => true,
         _ => true,
+    }
+}
+
+fn is_exempt_foreign_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    terminator: &Terminator<'tcx>,
+) -> bool {
+    let Some(def_id) = direct_callee(tcx, body, terminator) else { return false };
+    tcx.is_compiler_builtins(def_id.krate) || is_preempt_runtime_attr(tcx, def_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BalanceState, DepthState};
+
+    #[test]
+    fn merge_combines_depth_and_poison() {
+        let active = BalanceState::ZERO.enter();
+        let merged = active.merge(BalanceState::ZERO);
+        assert_eq!(merged.depth, DepthState::Unknown);
+        assert!(!merged.poisoned);
+
+        let poisoned = BalanceState { depth: DepthState::Known(2), poisoned: true };
+        let merged = active.merge(poisoned);
+        assert_eq!(merged.depth, DepthState::Unknown);
+        assert!(merged.poisoned);
+    }
+
+    #[test]
+    fn depth_transitions_balance_enters_and_exits() {
+        let nested = BalanceState::ZERO.enter().enter();
+        assert_eq!(nested.depth, DepthState::Known(2));
+        assert_eq!(nested.exit().unwrap().depth, DepthState::Known(1));
+        assert_eq!(nested.exit().unwrap().exit().unwrap(), BalanceState::ZERO);
+
+        let unknown = BalanceState { depth: DepthState::Unknown, poisoned: false };
+        assert_eq!(unknown.enter().exit().unwrap().depth, DepthState::Unknown);
+    }
+
+    #[test]
+    fn poison_dominates_merged_paths_and_protects_ops() {
+        let poisoned = BalanceState::ZERO.poison();
+        let merged = BalanceState::ZERO.merge(poisoned);
+        assert!(merged.poisoned);
+        assert!(merged.can_poll());
+        assert!(!merged.enter().can_poll());
+        assert!(merged.protects_uninterruptible_operation());
+        assert!(merged.enter().exit().unwrap().poisoned);
+    }
+
+    #[test]
+    fn enter_exit_mismatches_are_detected() {
+        assert!(BalanceState::ZERO.exit().is_err());
+        assert!(BalanceState::ZERO.enter().has_unbalanced_exit());
+        assert!(!BalanceState::ZERO.enter().poison().has_unbalanced_exit());
     }
 }

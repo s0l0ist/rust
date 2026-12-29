@@ -213,6 +213,14 @@ impl AllocatorMarker for Marker {}
 #[allow(dead_code)]
 struct AllocatorHolder(Arc<dyn AllocatorMarker + Send + Sync>);
 
+#[inline(never)]
+fn bump_raw_ptr_and_depth(ptr: *mut u64) -> usize {
+    unsafe {
+        *ptr = (*ptr).wrapping_add(1);
+    }
+    depth()
+}
+
 fn main() {
     check_clean();
 
@@ -265,13 +273,15 @@ fn main() {
     check_clean();
 
     // Returning a `!Send` raw pointer to `static mut` through an indirect call
-    // keeps the target body unpoisoned and poisons on Return.
+    // avoids poisoning the task; instead, the caller treats the returned raw
+    // pointer as `UnknownRaw` and defers when dereferencing it.
     let get_raw: fn() -> (*mut u64, bool) = get_global_mut_ptr_unpoisoned_during_body;
     let (raw_ptr, poisoned_inside) = get_raw();
     assert!(!raw_ptr.is_null());
-    assert!(!poisoned_inside, "PreemptIndirect must place poison on Return for self-instrumented targets");
-    assert!(check_poll_boundary_depth().1);
-    assert!(clear_poison());
+    assert!(!poisoned_inside);
+    check_clean();
+    let deref_depth = bump_raw_ptr_and_depth(raw_ptr);
+    assert!(deref_depth > 0);
     check_clean();
 
     // Returning a `Send` struct wrapping a TLS pointer keeps the target body

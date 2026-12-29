@@ -1218,6 +1218,54 @@ impl<'tcx> Ty<'tcx> {
         }
     }
 
+    /// Checks whether values of this type implement `Send` for preemption analysis.
+    pub fn is_preempt_send(self, tcx: TyCtxt<'tcx>, typing_env: ty::TypingEnv<'tcx>) -> bool {
+        match self.kind() {
+            ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Bool
+            | ty::Char
+            | ty::Str
+            | ty::Never
+            | ty::FnDef(..)
+            | ty::FnPtr(..)
+            | ty::Error(_) => return true,
+            ty::RawPtr(..) => return false,
+            _ => {}
+        }
+        if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
+            return false;
+        }
+        let ty = tcx.erase_and_anonymize_regions(self);
+        tcx.is_send_raw(typing_env.as_query_input(ty))
+    }
+
+    /// Computes the structural properties used by preemption analysis.
+    pub fn preempt_ty_props(
+        self,
+        tcx: TyCtxt<'tcx>,
+    ) -> crate::middle::preempt::PreemptTyProps {
+        use crate::middle::preempt::PreemptTyProps;
+
+        if matches!(
+            self.kind(),
+            ty::Int(_)
+                | ty::Uint(_)
+                | ty::Float(_)
+                | ty::Bool
+                | ty::Char
+                | ty::Str
+                | ty::Never
+                | ty::FnDef(..)
+                | ty::Error(_)
+        ) || !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled()
+        {
+            return PreemptTyProps::EMPTY;
+        }
+        tcx.preempt_ty_props(tcx.erase_and_anonymize_regions(self))
+    }
+
     /// Fast path helper for testing if a type is `PreemptGuardFree`.
     pub fn is_trivially_preempt_guard_free(self) -> bool {
         match self.kind() {

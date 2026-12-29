@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
 
 use rustc_abi::FieldIdx;
-use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_index::bit_set::DenseBitSet;
-use rustc_middle::mir::interpret::Scalar;
+use rustc_middle::middle::preempt::PreemptTyProps;
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
-use rustc_span::{Spanned, sym};
+use rustc_middle::ty::{Ty, TyCtxt, TypingEnv};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SyncTargetBase {
@@ -19,20 +17,36 @@ pub(crate) enum SyncTargetBase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SyncTarget {
     pub(crate) base: SyncTargetBase,
-    pub(crate) field: Option<FieldIdx>,
+    pub(crate) fields: [Option<FieldIdx>; 4],
+    pub(crate) field_len: u8,
 }
 
 impl SyncTarget {
-    pub(crate) fn matches(self, other: Self) -> bool {
-        self.base == other.base
-            && (self.field.is_none() || other.field.is_none() || self.field == other.field)
+    pub(crate) const fn new(base: SyncTargetBase) -> Self {
+        Self { base, fields: [None; 4], field_len: 0 }
     }
-}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AtomicOrderingFlags {
-    pub(crate) acquire: bool,
-    pub(crate) release: bool,
+    #[cfg(test)]
+    pub(crate) fn with_field(mut self, field: FieldIdx) -> Self {
+        self.push_field(field);
+        self
+    }
+
+    pub(crate) fn push_field(&mut self, field: FieldIdx) {
+        let idx = self.field_len as usize;
+        if idx < self.fields.len() {
+            self.fields[idx] = Some(field);
+            self.field_len += 1;
+        }
+    }
+
+    pub(crate) fn matches(self, other: Self) -> bool {
+        if self.base != other.base {
+            return false;
+        }
+        let shared = self.field_len.min(other.field_len) as usize;
+        (0..shared).all(|idx| self.fields[idx] == other.fields[idx])
+    }
 }
 
 pub(crate) struct SyncRegionResult {
@@ -40,595 +54,12 @@ pub(crate) struct SyncRegionResult {
     pub(crate) self_contained_sync_section: bool,
 }
 
-pub(crate) fn is_atomic_rmw(name: &str) -> bool {
-    [
-        "atomic_cxchg",
-        "atomic_xchg",
-        "atomic_xadd",
-        "atomic_xsub",
-        "atomic_and",
-        "atomic_or",
-        "atomic_xor",
-        "atomic_nand",
-        "atomic_max",
-        "atomic_min",
-        "atomic_umax",
-        "atomic_umin",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
-}
-
-pub(crate) fn atomic_intrinsic_ordering_flags<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    args: ty::GenericArgs<'tcx>,
-) -> AtomicOrderingFlags {
-    let mut saw_ordering = false;
-    let mut flags = AtomicOrderingFlags::default();
-    for ct in args.consts() {
-        let ty::ConstKind::Value(val) = ct.kind() else {
-            continue;
-        };
-        let ty::Adt(adt, _) = val.ty.kind() else {
-            continue;
-        };
-        if tcx.opt_item_name(adt.did()).is_none_or(|name| name.as_str() != "AtomicOrdering") {
-            continue;
-        }
-        saw_ordering = true;
-        match val.to_branch()[0].to_leaf().to_atomic_ordering() {
-            ty::AtomicOrdering::Relaxed => {}
-            ty::AtomicOrdering::Acquire => flags.acquire = true,
-            ty::AtomicOrdering::Release => flags.release = true,
-            ty::AtomicOrdering::AcqRel | ty::AtomicOrdering::SeqCst => {
-                flags.acquire = true;
-                flags.release = true;
-            }
-        }
-    }
-    if saw_ordering { flags } else { AtomicOrderingFlags { acquire: true, release: true } }
-}
-
-fn ordering_variant_flags(name: &str) -> Option<AtomicOrderingFlags> {
-    match name {
-        "Relaxed" => Some(AtomicOrderingFlags::default()),
-        "Acquire" => Some(AtomicOrderingFlags { acquire: true, release: false }),
-        "Release" => Some(AtomicOrderingFlags { acquire: false, release: true }),
-        "AcqRel" | "SeqCst" => Some(AtomicOrderingFlags { acquire: true, release: true }),
-        _ => None,
-    }
-}
-
-fn ordering_flags_for_discriminant<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    adt: ty::AdtDef<'tcx>,
-    discriminant: u128,
-) -> Option<AtomicOrderingFlags> {
-    adt.variants().iter_enumerated().find_map(|(variant_idx, variant)| {
-        (adt.discriminant_for_variant(tcx, variant_idx).val == discriminant)
-            .then(|| ordering_variant_flags(variant.name.as_str()))
-            .flatten()
-    })
-}
-
-fn constant_ordering_discriminant(operand: &Operand<'_>) -> Option<u128> {
-    let Operand::Constant(constant) = operand else {
-        return None;
-    };
-    match constant.const_ {
-        Const::Val(ConstValue::Scalar(Scalar::Int(value)), _) => Some(value.to_bits_unchecked()),
-        _ => None,
-    }
-}
-
-fn assignment_ordering_discriminant<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    block: BasicBlock,
-    local: Local,
-    ordering_adt: ty::AdtDef<'tcx>,
-) -> Option<u128> {
-    for statement in body.basic_blocks[block].statements.iter().rev() {
-        let StatementKind::Assign(assignment) = &statement.kind else {
-            continue;
-        };
-        let (destination, value) = &**assignment;
-        if destination.local != local || !destination.projection.is_empty() {
-            continue;
-        }
-        return match value {
-            Rvalue::Use(operand, _) => constant_ordering_discriminant(operand),
-            Rvalue::Aggregate(kind, _) => match &**kind {
-                AggregateKind::Adt(def_id, variant_idx, ..) if *def_id == ordering_adt.did() => {
-                    Some(ordering_adt.discriminant_for_variant(tcx, *variant_idx).val)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-    }
-    None
-}
-
-fn call_block_for_args<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    def_id: DefId,
-    call_args: &[Spanned<Operand<'tcx>>],
-) -> Option<BasicBlock> {
-    body.basic_blocks.indices().find(|&block| {
-        let TerminatorKind::Call { func, args, .. } = &body.basic_blocks[block].terminator.kind
-        else {
-            return false;
-        };
-        let ty::FnDef(callee, _) = func.ty(&body.local_decls, tcx).kind() else {
-            return false;
-        };
-        callee == def_id
-            && args.len() == call_args.len()
-            && args.iter().zip(call_args).all(|(actual, expected)| actual.node == expected.node)
-    })
-}
-
-fn def_id_in_core_sync_atomic(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    if tcx.crate_name(def_id.krate) != sym::core {
-        return false;
-    }
-    let path = tcx.def_path(def_id);
-    let mut modules = path.data.iter().filter_map(|elem| match elem.data {
-        rustc_hir::definitions::DefPathData::TypeNs(s) => Some(s),
-        _ => None,
-    });
-    modules.next().is_some_and(|s| s.as_str() == "sync")
-        && modules.next().is_some_and(|s| s.as_str() == "atomic")
-}
-
-pub(crate) fn call_atomic_ordering_flags<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    def_id: DefId,
-    call_args: &[Spanned<Operand<'tcx>>],
-) -> Option<AtomicOrderingFlags> {
-    if !def_id_in_core_sync_atomic(tcx, def_id) {
-        return None;
-    }
-
-    let item_name = tcx.item_name(def_id);
-    let name = item_name.as_str();
-    let is_load = name == "load";
-    let is_store = name == "store";
-    let is_rmw = matches!(
-        name,
-        "compare_exchange"
-            | "compare_exchange_weak"
-            | "swap"
-            | "fetch_add"
-            | "fetch_sub"
-            | "fetch_and"
-            | "fetch_nand"
-            | "fetch_or"
-            | "fetch_xor"
-            | "fetch_max"
-            | "fetch_min"
-            | "fetch_update"
-            | "fence"
-    );
-    if !is_load && !is_store && !is_rmw {
-        return None;
-    }
-
-    let call_block = call_block_for_args(tcx, body, def_id, call_args);
-    let mut saw_ordering = false;
-    let mut flags = AtomicOrderingFlags::default();
-    for argument in call_args {
-        let arg_ty = argument.node.ty(&body.local_decls, tcx);
-        let ty::Adt(adt, _) = arg_ty.kind() else {
-            continue;
-        };
-        if !adt.is_enum()
-            || tcx.item_name(adt.did()) != sym::Ordering
-            || tcx.crate_name(adt.did().krate) != sym::core
-        {
-            continue;
-        }
-        saw_ordering = true;
-
-        let discriminant = if let Some(value) = constant_ordering_discriminant(&argument.node) {
-            value
-        } else {
-            let place = match &argument.node {
-                Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
-                    Some(*place)
-                }
-                _ => None,
-            }?;
-            let block = call_block?;
-            assignment_ordering_discriminant(tcx, body, block, place.local, adt)?
-        };
-        let resolved = ordering_flags_for_discriminant(tcx, adt, discriminant)?;
-        flags.acquire |= resolved.acquire;
-        flags.release |= resolved.release;
-    }
-
-    if !saw_ordering {
-        return None;
-    }
-    if is_load {
-        Some(AtomicOrderingFlags::default())
-    } else if is_store {
-        Some(AtomicOrderingFlags { acquire: false, release: flags.release })
-    } else {
-        Some(flags)
-    }
-}
-
-fn adt_contains_sync_primitive<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    root_ty: Ty<'tcx>,
-) -> bool {
-    let mut pending = vec![root_ty];
-    let mut seen = FxHashSet::default();
-    let mut steps = 0usize;
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        steps += 1;
-        if steps > 256 {
-            return false;
-        }
-        match cur.kind() {
-            ty::RawPtr(..) | ty::Ref(..) => {}
-            ty::Array(inner, _) | ty::Slice(inner) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(adt, args) => {
-                if adt.is_unsafe_cell() || def_id_in_core_sync_atomic(tcx, adt.did()) {
-                    return true;
-                }
-                if adt.is_phantom_data()
-                    || adt.is_box()
-                    || tcx.is_diagnostic_item(sym::Vec, adt.did())
-                    || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                    || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull)
-                    || adt.is_union()
-                {
-                    continue;
-                }
-                for field in adt.all_fields() {
-                    if let Ok(field_ty) =
-                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    {
-                        pending.push(field_ty);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn is_transparent_result_enum(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    tcx.is_diagnostic_item(sym::Option, def_id)
-        || tcx.is_diagnostic_item(sym::Result, def_id)
-        || tcx.is_lang_item(def_id, rustc_attr_ir::LangItem::Poll)
-}
-
-fn ty_is_refcount_wrapper<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
-    while let ty::Pat(inner, _) = ty.kind() {
-        ty = inner;
-    }
-    let ty::Adt(adt, _) = ty.kind() else {
-        return false;
-    };
-    tcx.is_diagnostic_item(sym::Arc, adt.did())
-        || tcx.is_diagnostic_item(sym::Rc, adt.did())
-        || (tcx.crate_name(adt.did().krate) == sym::alloc
-            && tcx.opt_item_name(adt.did()).is_some_and(|name| name.as_str() == "Weak"))
-}
-
 pub(crate) fn ty_is_excluded_refcount_wrapper<'tcx>(
     tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
+    _env: TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
-    ty_is_excluded_refcount_wrapper_depth(tcx, env, ty, 0)
-}
-
-fn ty_is_excluded_refcount_wrapper_depth<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    mut ty: Ty<'tcx>,
-    depth: usize,
-) -> bool {
-    while let ty::Pat(inner, _) = ty.kind() {
-        ty = inner;
-    }
-    if ty_is_refcount_wrapper(tcx, ty) {
-        return true;
-    }
-    if depth >= 8 {
-        return false;
-    }
-    let ty::Adt(adt, args) = ty.kind() else {
-        return false;
-    };
-    if !is_transparent_result_enum(tcx, adt.did()) {
-        return false;
-    }
-
-    let mut found_refcount_wrapper = false;
-    for payload in args.types() {
-        if ty_is_excluded_refcount_wrapper_depth(tcx, env, payload, depth + 1) {
-            found_refcount_wrapper = true;
-        } else if payload.needs_drop(tcx, env) {
-            return false;
-        }
-    }
-    found_refcount_wrapper
-}
-
-fn adt_is_lock_container<'tcx>(tcx: TyCtxt<'tcx>, adt: ty::AdtDef<'tcx>) -> bool {
-    adt.is_box()
-        || tcx.is_diagnostic_item(sym::Arc, adt.did())
-        || tcx.is_diagnostic_item(sym::Rc, adt.did())
-        || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull)
-        || tcx.is_diagnostic_item(sym::Vec, adt.did())
-        || tcx.is_diagnostic_item(sym::VecDeque, adt.did())
-        || adt.is_unsafe_cell()
-        || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::MaybeUninit)
-        || adt.is_manually_drop()
-        || tcx.is_diagnostic_item(sym::OnceLock, adt.did())
-}
-
-fn adt_is_core_atomic_type(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
-    def_id_in_core_sync_atomic(tcx, adt.did())
-        && tcx.item_name(adt.did()).as_str().starts_with("Atomic")
-}
-
-fn collect_lock_adts<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    root_ty: Ty<'tcx>,
-    out: &mut FxHashSet<Ty<'tcx>>,
-) {
-    let mut pending = vec![root_ty];
-    let mut seen = FxHashSet::default();
-    let mut steps = 0usize;
-    while let Some(cur) = pending.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        steps += 1;
-        if steps > 256 {
-            break;
-        }
-        match cur.kind() {
-            ty::Ref(_, inner, _) | ty::RawPtr(inner, _) | ty::Pat(inner, _) => pending.push(inner),
-            ty::Slice(inner) | ty::Array(inner, _) => pending.push(inner),
-            ty::Tuple(elems) => pending.extend(elems.iter()),
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() || adt.is_union() {
-                    continue;
-                }
-                if adt_is_core_atomic_type(tcx, adt) {
-                    out.insert(tcx.erase_and_anonymize_regions(cur));
-                    continue;
-                }
-                if adt_is_lock_container(tcx, adt) {
-                    if let Some(elem) = args.types().next() {
-                        pending.push(elem);
-                    }
-                    continue;
-                }
-                if !is_transparent_result_enum(tcx, adt.did())
-                    && !tcx.is_diagnostic_item(sym::Vec, adt.did())
-                    && !def_id_in_core_sync_atomic(tcx, adt.did())
-                    && adt_contains_sync_primitive(tcx, env, cur)
-                {
-                    out.insert(tcx.erase_and_anonymize_regions(cur));
-                }
-                for field in adt.all_fields() {
-                    if let Ok(field_ty) =
-                        tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                    {
-                        pending.push(field_ty);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn output_ty_looks_like_sync_guard<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    body: &Body<'tcx>,
-    global_static_locals: &DenseBitSet<Local>,
-    output_ty: Ty<'tcx>,
-) -> bool {
-    ty_looks_like_sync_guard_with_extra_roots(tcx, env, body, global_static_locals, &[], output_ty)
-}
-
-pub(crate) fn ty_looks_like_sync_guard_with_extra_roots<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    env: TypingEnv<'tcx>,
-    body: &Body<'tcx>,
-    global_static_locals: &DenseBitSet<Local>,
-    extra_lock_roots: &[Ty<'tcx>],
-    output_ty: Ty<'tcx>,
-) -> bool {
-    if ty_is_excluded_refcount_wrapper(tcx, env, output_ty) {
-        return false;
-    }
-    let mut lock_adts = FxHashSet::default();
-    let mut input_adts = FxHashSet::default();
-    for local in body.args_iter() {
-        let arg_ty = body.local_decls[local].ty;
-        collect_lock_adts(tcx, env, arg_ty, &mut lock_adts);
-        let peeled = arg_ty.peel_refs();
-        if let ty::Adt(adt, args) = peeled.kind() {
-            if adt.is_box()
-                || tcx.is_diagnostic_item(sym::Arc, adt.did())
-                || tcx.is_diagnostic_item(sym::Rc, adt.did())
-            {
-                if let Some(elem) = args.types().next()
-                    && matches!(elem.kind(), ty::Adt(..))
-                {
-                    input_adts.insert(tcx.erase_and_anonymize_regions(elem));
-                }
-            } else {
-                input_adts.insert(tcx.erase_and_anonymize_regions(peeled));
-            }
-        }
-    }
-    for local in global_static_locals.iter() {
-        collect_lock_adts(tcx, env, body.local_decls[local].ty, &mut lock_adts);
-    }
-    for &root_ty in extra_lock_roots {
-        collect_lock_adts(tcx, env, root_ty, &mut lock_adts);
-    }
-    if lock_adts.is_empty() {
-        return false;
-    }
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    enum GuardWalkState {
-        TopLevel,
-        InStructField,
-        BehindHandle,
-    }
-    let is_handle_wrapper = |inner: Ty<'tcx>| {
-        matches!(inner.kind(), ty::Slice(..) | ty::Array(..) | ty::Tuple(..) | ty::Pat(..))
-            || matches!(
-                inner.kind(),
-                ty::Adt(adt, _)
-                    if adt_is_lock_container(tcx, adt)
-                        || is_transparent_result_enum(tcx, adt.did())
-            )
-    };
-    let mut pending = vec![(output_ty, GuardWalkState::TopLevel)];
-    let mut seen = FxHashSet::default();
-    let mut steps = 0usize;
-    while let Some((cur, state)) = pending.pop() {
-        if !seen.insert((cur, state)) {
-            continue;
-        }
-        steps += 1;
-        if steps > 256 {
-            break;
-        }
-        match cur.kind() {
-            ty::Pat(inner, _) => pending.push((inner, state)),
-            ty::Slice(inner) | ty::Array(inner, _) => pending.push((inner, state)),
-            ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => {
-                let mut inner = pointee;
-                while let ty::Pat(next, _) = inner.kind() {
-                    inner = next;
-                }
-                if matches!(inner.kind(), ty::Adt(..))
-                    && lock_adts.contains(&tcx.erase_and_anonymize_regions(inner))
-                {
-                    return true;
-                }
-                if is_handle_wrapper(inner) {
-                    pending.push((inner, GuardWalkState::BehindHandle));
-                }
-            }
-            ty::Tuple(elems) => pending.extend(elems.iter().map(|elem| (elem, state))),
-            ty::Adt(adt, args) => {
-                if adt.is_phantom_data() || adt.is_union() {
-                    continue;
-                }
-                if state == GuardWalkState::BehindHandle
-                    && lock_adts.contains(&tcx.erase_and_anonymize_regions(cur))
-                {
-                    return true;
-                }
-                if is_transparent_result_enum(tcx, adt.did()) {
-                    for field in adt.all_fields() {
-                        if let Ok(field_ty) =
-                            tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                        {
-                            pending.push((field_ty, state));
-                        }
-                    }
-                    continue;
-                }
-                if tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::NonNull) {
-                    if let Some(elem) = args.types().next() {
-                        if lock_adts.contains(&tcx.erase_and_anonymize_regions(elem)) {
-                            return true;
-                        }
-                        if is_handle_wrapper(elem) {
-                            pending.push((elem, GuardWalkState::BehindHandle));
-                        }
-                    }
-                    continue;
-                }
-                if tcx.is_diagnostic_item(sym::Arc, adt.did())
-                    || tcx.is_diagnostic_item(sym::Rc, adt.did())
-                {
-                    if state != GuardWalkState::TopLevel
-                        && let Some(elem) = args.types().next()
-                    {
-                        if matches!(elem.kind(), ty::Adt(..))
-                            && lock_adts.contains(&tcx.erase_and_anonymize_regions(elem))
-                        {
-                            return true;
-                        }
-                        if is_handle_wrapper(elem) {
-                            pending.push((elem, GuardWalkState::BehindHandle));
-                        }
-                    }
-                    continue;
-                }
-                if adt.is_manually_drop()
-                    || tcx.is_lang_item(adt.did(), rustc_attr_ir::LangItem::MaybeUninit)
-                {
-                    if let Some(elem) = args.types().next() {
-                        pending.push((elem, state));
-                    }
-                    continue;
-                }
-                if adt.is_box() {
-                    if let Some(elem) = args.types().next() {
-                        if matches!(elem.kind(), ty::Adt(..))
-                            && lock_adts.contains(&tcx.erase_and_anonymize_regions(elem))
-                        {
-                            return true;
-                        }
-                        pending.push((elem, state));
-                    }
-                    continue;
-                }
-                if state == GuardWalkState::TopLevel
-                    && input_adts.contains(&tcx.erase_and_anonymize_regions(cur))
-                {
-                    continue;
-                }
-                if adt_is_lock_container(tcx, adt) {
-                    if let Some(elem) = args.types().next() {
-                        pending.push((elem, state));
-                    }
-                    continue;
-                }
-                if state != GuardWalkState::BehindHandle {
-                    for field in adt.all_fields() {
-                        if let Ok(field_ty) =
-                            tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
-                        {
-                            pending.push((field_ty, GuardWalkState::InStructField));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    ty.preempt_ty_props(tcx).contains(PreemptTyProps::IS_REFCOUNT_WRAPPER)
 }
 
 fn compute_sync_region_over_edges(
@@ -697,6 +128,9 @@ fn compute_sync_region_over_edges(
                         stack.push(successor);
                     }
                 }
+            }
+            if !reached_pure_release {
+                continue;
             }
 
             let mut backward = DenseBitSet::new_empty(block_count);
@@ -949,9 +383,89 @@ pub(crate) fn has_unreleased_acquire_reaching_return(
     )
 }
 
+fn has_unacquired_sync_release_over_edges(
+    is_cleanup: &[bool],
+    succs: &[Vec<BasicBlock>],
+    sync_acquire_blocks: &DenseBitSet<BasicBlock>,
+    unacquired_candidate_releases: &DenseBitSet<BasicBlock>,
+    paired_releases: &[(BasicBlock, BasicBlock)],
+) -> bool {
+    let mut paired_acquire_blocks = DenseBitSet::new_empty(succs.len());
+    let mut paired_release_blocks = DenseBitSet::new_empty(succs.len());
+    for &(acq_bb, rel_bb) in paired_releases {
+        if !is_cleanup[acq_bb.index()] && !is_cleanup[rel_bb.index()] {
+            paired_acquire_blocks.insert(acq_bb);
+            paired_release_blocks.insert(rel_bb);
+        }
+    }
+
+    if unacquired_candidate_releases
+        .iter()
+        .filter(|&rel_bb| !is_cleanup[rel_bb.index()])
+        .all(|rel_bb| {
+            paired_release_blocks.contains(rel_bb) || paired_acquire_blocks.contains(rel_bb)
+        })
+    {
+        return false;
+    }
+
+    let start = BasicBlock::from_usize(0);
+    if is_cleanup[start.index()] {
+        return false;
+    }
+    let mut visited = DenseBitSet::new_empty(succs.len());
+    visited.insert(start);
+    let mut stack = vec![start];
+    while let Some(bb) = stack.pop() {
+        if unacquired_candidate_releases.contains(bb)
+            && !paired_release_blocks.contains(bb)
+            && !paired_acquire_blocks.contains(bb)
+        {
+            return true;
+        }
+        if sync_acquire_blocks.contains(bb) && !paired_acquire_blocks.contains(bb) {
+            continue;
+        }
+        for &successor in &succs[bb.index()] {
+            if !is_cleanup[successor.index()] && visited.insert(successor) {
+                stack.push(successor);
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn has_unacquired_sync_release(
+    body: &Body<'_>,
+    sync_acquire_blocks: &DenseBitSet<BasicBlock>,
+    unacquired_candidate_releases: &DenseBitSet<BasicBlock>,
+    paired_releases: &[(BasicBlock, BasicBlock)],
+) -> bool {
+    let is_cleanup: Vec<_> = body.basic_blocks.iter().map(|block| block.is_cleanup).collect();
+    let succs: Vec<Vec<_>> = body
+        .basic_blocks
+        .iter()
+        .map(|block| {
+            block
+                .terminator
+                .successors()
+                .filter(|&successor| !body.basic_blocks[successor].is_cleanup)
+                .collect()
+        })
+        .collect();
+    has_unacquired_sync_release_over_edges(
+        &is_cleanup,
+        &succs,
+        sync_acquire_blocks,
+        unacquired_candidate_releases,
+        paired_releases,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preempt::intrinsics::is_atomic_rmw;
 
     fn blocks(count: usize, indices: &[usize]) -> DenseBitSet<BasicBlock> {
         let mut result = DenseBitSet::new_empty(count);
@@ -959,6 +473,64 @@ mod tests {
             result.insert(BasicBlock::from_usize(index));
         }
         result
+    }
+
+    fn unacquired_release(
+        succs: &[&[usize]],
+        acquire: &[usize],
+        candidates: &[usize],
+        paired: &[(usize, usize)],
+    ) -> bool {
+        let edges: Vec<Vec<_>> = succs
+            .iter()
+            .map(|targets| targets.iter().map(|&target| BasicBlock::from_usize(target)).collect())
+            .collect();
+        let pairs: Vec<_> = paired
+            .iter()
+            .map(|&(a, r)| (BasicBlock::from_usize(a), BasicBlock::from_usize(r)))
+            .collect();
+        has_unacquired_sync_release_over_edges(
+            &vec![false; edges.len()],
+            &edges,
+            &blocks(edges.len(), acquire),
+            &blocks(edges.len(), candidates),
+            &pairs,
+        )
+    }
+
+    #[test]
+    fn sync_target_multi_field_distinguishes_nested_siblings() {
+        let base = SyncTargetBase::Local(Local::from_usize(1));
+        let field_0 = FieldIdx::from_u32(0);
+        let field_1 = FieldIdx::from_u32(1);
+        let root = SyncTarget::new(base);
+        let inner = root.with_field(field_0);
+        let nested_a = inner.with_field(field_0);
+        let nested_b = inner.with_field(field_1);
+
+        assert!(!nested_a.matches(nested_b));
+        assert!(inner.matches(nested_a));
+        assert!(root.matches(nested_a));
+    }
+
+    #[test]
+    fn unacquired_release_plain_unlock_returns_true() {
+        assert!(unacquired_release(&[&[1], &[]], &[], &[1], &[]));
+    }
+
+    #[test]
+    fn unacquired_release_paired_internal_lock_returns_false() {
+        assert!(!unacquired_release(&[&[1], &[]], &[0], &[1], &[(0, 1)]));
+    }
+
+    #[test]
+    fn unacquired_release_after_paired_queue_lock_returns_true() {
+        assert!(unacquired_release(&[&[1], &[2], &[]], &[0], &[2], &[(0, 1)]));
+    }
+
+    #[test]
+    fn unacquired_release_after_unpaired_acquire_returns_false() {
+        assert!(!unacquired_release(&[&[1], &[2], &[]], &[1], &[2], &[]));
     }
 
     fn region(
@@ -1232,5 +804,17 @@ mod tests {
             &[2, 4],
             &[(0, 4), (1, 2)],
         ));
+    }
+
+    #[test]
+    fn paired_acqrel_acquire_does_not_count_as_unacquired_release() {
+        assert!(!unacquired_release(&[&[1], &[]], &[0], &[0, 1], &[(0, 1)]));
+    }
+
+    #[test]
+    fn acqrel_without_subsequent_pure_release_does_not_defer_unrelated_deref() {
+        let result = region(&[&[1], &[2], &[]], &[0], &[0], &[2], false);
+        assert!(result.deferred_blocks.is_empty());
+        assert!(!result.self_contained_sync_section);
     }
 }

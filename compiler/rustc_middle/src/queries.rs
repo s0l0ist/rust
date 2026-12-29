@@ -88,7 +88,7 @@ use crate::middle::debugger_visualizer::DebuggerVisualizerFile;
 use crate::middle::deduced_param_attrs::DeducedParamAttrs;
 use crate::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
 use crate::middle::lib_features::LibFeatures;
-use crate::middle::preempt::PreemptSummary;
+use crate::middle::preempt::{PreemptSummary, PreemptTyProps};
 use crate::middle::privacy::EffectiveVisibilities;
 use crate::middle::resolve::{
     AstOwner, DocLinkResMap, ModChild, ResolverAstLowering, ResolverGlobalCtxt,
@@ -1729,6 +1729,9 @@ rustc_queries! {
     query is_preempt_value_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
         desc { "computing whether `{}` is `PreemptValue`", env.value }
     }
+    query is_send_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
+        desc { "computing whether `{}` is `Send`", env.value }
+    }
     /// Query backing `Ty::is_unpin`.
     query is_unpin_raw(env: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>) -> bool {
         desc { "computing whether `{}` is `Unpin`", env.value }
@@ -2860,8 +2863,8 @@ rustc_queries! {
         desc { "collecting direct preemption callees for `{}`", key }
     }
 
-    query preempt_ty_is_send(key: ty::Ty<'tcx>) -> bool {
-        desc { "checking whether `{}` is `Send` for preemption analysis", key }
+    query preempt_ty_props(key: ty::Ty<'tcx>) -> PreemptTyProps {
+        desc { "computing preemption type properties for `{}`", key }
     }
 
     query preempt_def_attrs(key: DefId) -> usize {

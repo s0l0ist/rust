@@ -1034,7 +1034,7 @@ fn visit_instance_use<'tcx>(
                 } else {
                     sym::preempt_compiler_enter_fast
                 }),
-                sym::preempt_defer_exit => Some(sym::preempt_compiler_exit),
+                sym::preempt_defer_exit => Some(sym::preempt_compiler_exit_with),
                 sym::preempt_defer_poison => Some(sym::preempt_compiler_poison),
                 sym::preempt_safepoint_poll => Some(sym::preempt_compiler_poll_point),
                 _ => None,
@@ -1579,6 +1579,7 @@ fn collect_roots(tcx: TyCtxt<'_>, mode: MonoItemCollectionStrategy) -> Vec<MonoI
             sym::preempt_compiler_enter,
             sym::preempt_compiler_enter_fast,
             sym::preempt_compiler_exit,
+            sym::preempt_compiler_exit_with,
             sym::preempt_compiler_poison,
             sym::preempt_compiler_poll_point,
         ] {

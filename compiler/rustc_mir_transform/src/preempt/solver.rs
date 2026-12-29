@@ -5,19 +5,23 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::middle::preempt::{
-    BodyEffect, DeferralCauseKind, PreemptSummary, ReturnObligation, is_preempt_boundary_attr,
-    is_preempt_runtime_attr, preempt_root_kind,
+    BodyEffect, DeferralCauseKind, FnRole, PreemptSummary, PreemptTyProps, SummaryFlags,
+    is_preempt_boundary_attr, is_preempt_runtime_attr, preempt_root_kind,
 };
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use std::ops::Deref;
 
 use super::compose::{CallbackBoundaryKind, boundary_callback_arg_mask, compose_callback_into_boundary};
+pub(crate) use super::intrinsics::{
+    def_id_is_pure_intrinsic, is_pure_llvm_intrinsic, is_pure_register_intrinsic,
+};
+use super::intrinsics::{
+    atomic_intrinsic_ordering_flags, is_atomic_rmw, rustc_intrinsic_requires_caller,
+};
 use super::domains::{
     ptr_like_pointee, ty_can_carry_unknown_raw, ty_contains_fn_ptr, ty_contains_ptr_or_ref,
-    ty_is_send,
 };
-use super::sync_locks::{atomic_intrinsic_ordering_flags, is_atomic_rmw};
 
 enum MaybeOwnedBody<'tcx> {
     Borrowed(&'tcx Body<'tcx>),
@@ -45,7 +49,7 @@ fn instance_body<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> MaybeOwne
 
 fn leaf_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<PreemptSummary> {
     if let Some(summary) = special_summary(tcx, instance) {
-        if !summary.is_boundary
+        if !summary.is_boundary()
             && preempt_root_kind(tcx, instance.def_id())
                 != Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
@@ -55,11 +59,13 @@ fn leaf_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<Pre
     }
     let def_id = instance.def_id();
     if !matches!(instance.def, ty::InstanceKind::Shim(_)) && !tcx.is_mir_available(def_id) {
-        return Some(if def_id.is_local() {
+        let mut summary = if def_id.is_local() {
             PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata)
         } else {
             tcx.preempt_export_summary(def_id)
-        });
+        };
+        summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+        return Some(summary);
     }
     None
 }
@@ -69,7 +75,7 @@ fn callback_boundary_kind<'tcx>(
     instance: Instance<'tcx>,
     base: PreemptSummary,
 ) -> Option<CallbackBoundaryKind> {
-    if base.is_boundary {
+    if base.is_boundary() {
         Some(CallbackBoundaryKind::Trampoline)
     } else if preempt_root_kind(tcx, instance.def_id())
         == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
@@ -91,10 +97,15 @@ fn compose_callback_node<'tcx>(
 ) -> PreemptSummary {
     let mut next = current;
     if kind == CallbackBoundaryKind::TlsRoot {
-        next.is_section_protected_leaf = false;
+        next.role = FnRole::Normal;
     }
     for &callee in callees {
         if let Some(callee_summary) = summaries.get(&callee).copied() {
+            if callee_summary.flags.contains(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL)
+                || callee_summary.body_effect == BodyEffect::RequiresCallerDeferral
+            {
+                next.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+            }
             next = compose_callback_into_boundary(
                 base,
                 next,
@@ -102,6 +113,18 @@ fn compose_callback_node<'tcx>(
                 callee_summary,
                 boundary_callback_arg_mask(tcx, instance, callee),
             );
+        }
+    }
+    if tcx.is_mir_available(instance.def_id()) {
+        let body = instance_body(tcx, instance);
+        if super::analysis::cfg_has_backedge(&body)
+            || body.basic_blocks.iter().any(|block| {
+                matches!(block.terminator.kind, TerminatorKind::InlineAsm { .. })
+                    || matches!(block.terminator.kind, TerminatorKind::Call { ref func, .. }
+                        if !matches!(func.ty(&body.local_decls, tcx).kind(), ty::FnDef(..)))
+            })
+        {
+            next.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
         }
     }
     next
@@ -112,13 +135,15 @@ fn finalize_tls_root_leaf<'tcx>(
     instance: Instance<'tcx>,
     mut summary: PreemptSummary,
 ) -> PreemptSummary {
-    if summary.body_effect == BodyEffect::SelfContainedDeferred
-        && summary.return_obligation == ReturnObligation::None
+    if summary.role == FnRole::Normal
+        && summary.body_effect == BodyEffect::SelfContainedDeferred
+        && !summary.has_any_return_obligation()
         && tcx.is_mir_available(instance.def_id())
     {
         let body = instance_body(tcx, instance);
-        summary.is_section_protected_leaf =
-            super::analysis::is_section_protected_tls_leaf(tcx, instance, &body, summary);
+        if super::analysis::is_section_protected_tls_leaf(tcx, instance, &body, summary) {
+            summary.role = FnRole::SectionLeaf;
+        }
     }
     summary
 }
@@ -259,6 +284,14 @@ pub(crate) fn compute_preempt_mono_summary<'tcx>(
     tcx: TyCtxt<'tcx>,
     root: Instance<'tcx>,
 ) -> PreemptSummary {
+    let summary = compute_preempt_mono_summary_inner(tcx, root);
+    strip_refcount_drop_release(tcx, root, summary)
+}
+
+fn compute_preempt_mono_summary_inner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    root: Instance<'tcx>,
+) -> PreemptSummary {
     if !tcx.sess.opts.unstable_opts.preempt_mode.is_enabled() {
         return PreemptSummary::preemptible();
     }
@@ -352,10 +385,10 @@ pub(crate) fn compute_preempt_mono_summary<'tcx>(
     }
     if changed {
         for &member in &component {
-            summaries.insert(
-                member,
-                PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall),
-            );
+            let mut summary =
+                PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall);
+            summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+            summaries.insert(member, summary);
         }
     } else {
         for (member, _, _, boundary) in &member_data {
@@ -396,7 +429,7 @@ pub(crate) fn compute_preempt_direct_callees<'tcx>(
             // Collect the wrapped target callee so lowering distinguishes
             // self-instrumented targets (post-call poison on Return) from
             // RequiresCallerDeferral targets.
-        } else if summary.is_boundary
+        } else if summary.is_boundary()
             || preempt_root_kind(tcx, instance.def_id())
                 == Some(rustc_middle::middle::preempt::PreemptRootKind::Tls)
         {
@@ -463,7 +496,9 @@ pub(crate) fn compute_preempt_export_summary<'tcx>(
         return PreemptSummary::preemptible();
     }
     if tcx.generics_of(def_id).requires_monomorphization(tcx) {
-        return PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata);
+        let mut summary = PreemptSummary::requires_caller(DeferralCauseKind::MissingCrateMetadata);
+        summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+        return summary;
     }
     compute_preempt_mono_summary(tcx, Instance::mono(tcx, def_id))
 }
@@ -581,8 +616,20 @@ fn instance_only_references_stdlib<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'
 }
 
 fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<PreemptSummary> {
+    special_summary_inner(tcx, instance)
+        .map(|summary| strip_refcount_drop_release(tcx, instance, summary))
+}
+
+fn special_summary_inner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+) -> Option<PreemptSummary> {
     match instance.def {
-        ty::InstanceKind::Virtual(..) => return Some(PreemptSummary::preemptible()),
+        ty::InstanceKind::Virtual(..) => {
+            let mut summary = PreemptSummary::preemptible();
+            summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+            return Some(summary);
+        }
         ty::InstanceKind::Shim(ty::ShimKind::ClosureOnce { closure, .. })
             if is_preempt_runtime_attr(tcx, closure) =>
         {
@@ -606,28 +653,29 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
         None
     };
     if let Some(cause) = cause {
-        return Some(PreemptSummary::requires_caller(cause));
+        let mut summary = PreemptSummary::requires_caller(cause);
+        summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+        return Some(summary);
     }
     if is_preempt_runtime_attr(tcx, def_id) {
         return Some(PreemptSummary::runtime_internal());
     }
     if is_preempt_boundary_attr(tcx, def_id) {
         let env = TypingEnv::fully_monomorphized();
-        let mut summary = PreemptSummary::preemptible();
-        summary.is_boundary = true;
+        let mut summary = PreemptSummary::boundary();
         if matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
             let ret_ty = tcx
                 .instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx))
                 .output();
             if !ret_ty.is_preempt_guard_free(tcx, env) {
-                summary.return_obligation = ReturnObligation::TiedToReturn;
-                summary.primary_cause = DeferralCauseKind::UnsafeNonPriv;
+                summary.flags.insert(SummaryFlags::RETURNS_GUARD);
             }
         }
         return Some(summary);
     }
     if tcx.is_foreign_item(def_id) {
         let mut summary = PreemptSummary::requires_caller(DeferralCauseKind::ForeignFunctionCall);
+        summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
         let flags = tcx.codegen_fn_attrs(def_id).flags;
         let is_rust_allocator = flags.intersects(
             CodegenFnAttrFlags::ALLOCATOR
@@ -640,9 +688,9 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
                 .instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx))
                 .output();
             if (!ret_ty.is_preempt_value(tcx, env) && ty_can_carry_unknown_raw(tcx, env, ret_ty))
-                || ty_contains_fn_ptr(ret_ty)
+                || ty_contains_fn_ptr(tcx, ret_ty)
             {
-                summary.returns_unknown_raw = true;
+                summary.flags.insert(SummaryFlags::RETURNS_UNKNOWN_RAW);
             }
         }
         return Some(summary);
@@ -650,7 +698,9 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
     if rustc_middle::middle::preempt::has_preempt_uninstrumented_attr(tcx, def_id)
         && !rustc_middle::middle::preempt::is_preempt_uninstrumented_trampoline(tcx, def_id)
     {
-        return Some(PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall));
+        let mut summary = PreemptSummary::requires_caller(DeferralCauseKind::OpaqueIndirectCall);
+        summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+        return Some(summary);
     }
     if let Some(root) = preempt_root_kind(tcx, def_id) {
         let mut summary = match root {
@@ -663,7 +713,7 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             rustc_middle::middle::preempt::PreemptRootKind::SyncWait => {
                 let mut summary =
                     PreemptSummary::self_contained(DeferralCauseKind::SpinOrBlockingSync);
-                summary.has_sync_acquire = true;
+                summary.flags.insert(SummaryFlags::HAS_UNRELEASED_ACQUIRE);
                 summary
             }
         };
@@ -677,49 +727,57 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
             && instance.args.types().next().is_some_and(|key_ty| {
                 key_ty.is_freeze(tcx, env) && key_ty.is_preempt_value(tcx, env)
             });
-        if matches!(root, rustc_middle::middle::preempt::PreemptRootKind::Tls)
-            && (!ret_ty.is_preempt_guard_free(tcx, env)
-                || (!ret_ty.is_preempt_value(tcx, env)
-                    && !ty_is_send(tcx, env, ret_ty)
-                    && ty_contains_ptr_or_ref(tcx, env, ret_ty))
-                || tls_key_is_freeze)
-            || matches!(root, rustc_middle::middle::preempt::PreemptRootKind::ThreadId)
-                && !ret_ty.is_preempt_guard_free(tcx, env)
-            || matches!(root, rustc_middle::middle::preempt::PreemptRootKind::SyncWait)
-                && (!ret_ty.is_preempt_guard_free(tcx, env)
-                    || (!ret_ty.is_preempt_value(tcx, env) && ret_ty.needs_drop(tcx, env)))
-        {
-            summary.return_obligation = ReturnObligation::TiedToReturn;
-            if tls_key_is_freeze {
-                summary.primary_cause = DeferralCauseKind::ThreadIdentity;
+        let contains_ptr_or_ref = ty_contains_ptr_or_ref(tcx, env, ret_ty);
+        match root {
+            rustc_middle::middle::preempt::PreemptRootKind::Tls => {
+                if tls_key_is_freeze {
+                    summary.flags.insert(SummaryFlags::RETURNS_THREAD_ID);
+                }
+                if !ret_ty.is_preempt_guard_free(tcx, env)
+                    || (!ret_ty.is_preempt_value(tcx, env)
+                        && !ret_ty.is_preempt_send(tcx, env)
+                        && contains_ptr_or_ref)
+                {
+                    summary.flags.insert(SummaryFlags::RETURNS_TLS_ORIGIN);
+                }
+                if !summary.has_any_return_obligation() && !is_unit_or_unit_result(tcx, ret_ty) {
+                    summary.flags.insert(SummaryFlags::RETURNS_TLS_VALUE);
+                }
             }
-        } else if matches!(
-            root,
-            rustc_middle::middle::preempt::PreemptRootKind::Tls
-                | rustc_middle::middle::preempt::PreemptRootKind::ThreadId
-        ) && !is_unit_or_unit_result(tcx, ret_ty)
-        {
-            summary.returns_tls_value = true;
+            rustc_middle::middle::preempt::PreemptRootKind::ThreadId => {
+                if !ret_ty.is_preempt_guard_free(tcx, env) {
+                    summary.flags.insert(SummaryFlags::RETURNS_THREAD_ID);
+                }
+                if !summary.has_any_return_obligation() && !is_unit_or_unit_result(tcx, ret_ty) {
+                    summary.flags.insert(SummaryFlags::RETURNS_TLS_VALUE);
+                }
+            }
+            rustc_middle::middle::preempt::PreemptRootKind::SyncWait => {
+                if !ret_ty.is_preempt_guard_free(tcx, env)
+                    || (!ret_ty.is_preempt_value(tcx, env) && ret_ty.needs_drop(tcx, env))
+                {
+                    summary.flags.insert(SummaryFlags::RETURNS_GUARD);
+                }
+            }
         }
         return Some(summary);
     }
     if let Some(intrinsic) = tcx.intrinsic(def_id) {
         let ty::Intrinsic::Rustc(name) = intrinsic.name else {
-            return Some(PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv));
+            let mut summary = PreemptSummary::requires_caller(DeferralCauseKind::UnsafeNonPriv);
+            summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+            return Some(summary);
         };
         let text = name.as_str();
-        if is_atomic_rmw(text) {
+        if is_atomic_rmw(text) || text == "atomic_fence" {
             let mut summary = PreemptSummary::preemptible();
             let flags = atomic_intrinsic_ordering_flags(tcx, instance.args);
-            summary.has_sync_acquire = flags.acquire;
-            summary.has_sync_release = flags.release;
-            return Some(summary);
-        }
-        if text == "atomic_fence" {
-            let mut summary = PreemptSummary::preemptible();
-            let flags = atomic_intrinsic_ordering_flags(tcx, instance.args);
-            summary.has_sync_acquire = flags.acquire;
-            summary.has_sync_release = flags.release;
+            if flags.acquire {
+                summary.flags.insert(SummaryFlags::HAS_UNRELEASED_ACQUIRE);
+            }
+            if flags.release {
+                summary.flags.insert(SummaryFlags::HAS_UNACQUIRED_RELEASE);
+            }
             return Some(summary);
         }
         if text == "catch_unwind"
@@ -731,7 +789,9 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
         if text.starts_with("atomic_store") {
             let mut summary = PreemptSummary::preemptible();
             let flags = atomic_intrinsic_ordering_flags(tcx, instance.args);
-            summary.has_sync_release = flags.release;
+            if flags.release {
+                summary.flags.insert(SummaryFlags::HAS_UNACQUIRED_RELEASE);
+            }
             return Some(summary);
         }
         if matches!(text, "transmute" | "transmute_unchecked") {
@@ -765,7 +825,9 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
         _, Some(ty::ReifyReason::PreemptIndirect { .. }),
     )) = instance.def
     {
-        return Some(PreemptSummary::self_contained(DeferralCauseKind::OpaqueIndirectCall));
+        let mut summary = PreemptSummary::self_contained(DeferralCauseKind::OpaqueIndirectCall);
+        summary.flags.insert(SummaryFlags::HAS_LOOP_OR_OPAQUE_CALL);
+        return Some(summary);
     }
     if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(dropped_ty))) = instance.def {
         if dropped_ty
@@ -785,6 +847,99 @@ fn special_summary<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<
         return Some(tcx.preempt_export_summary(def_id));
     }
     None
+}
+
+fn strip_refcount_drop_release<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    mut summary: PreemptSummary,
+) -> PreemptSummary {
+    if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(dropped_ty))) = instance.def
+        && dropped_ty
+            .preempt_ty_props(tcx)
+            .contains(PreemptTyProps::IS_REFCOUNT_WRAPPER)
+    {
+        summary.flags.remove(SummaryFlags::HAS_UNACQUIRED_RELEASE);
+    }
+    summary
+}
+
+pub(crate) fn lookup_drop_glue_has_unacquired_release<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    drop_inst: Instance<'tcx>,
+    current_root: Instance<'tcx>,
+    summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+) -> bool {
+    if let Some(summary) = summaries.get(&drop_inst) {
+        return summary.flags.contains(SummaryFlags::HAS_UNACQUIRED_RELEASE);
+    }
+
+    let root_refs_local = instance_references_crate(current_root, LOCAL_CRATE);
+    let root_only_stdlib = instance_only_references_stdlib(tcx, current_root);
+    let can_expand = |instance: Instance<'tcx>| {
+        if matches!(
+            instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::Reify(
+                _,
+                Some(ty::ReifyReason::PreemptIndirect { .. }),
+            ))
+        ) {
+            return false;
+        }
+        if root_refs_local && !instance_references_crate(instance, LOCAL_CRATE) {
+            return false;
+        }
+        if !root_refs_local && !root_only_stdlib && instance_only_references_stdlib(tcx, instance) {
+            return false;
+        }
+        true
+    };
+
+    let mut pending = vec![(drop_inst, 0usize)];
+    let mut visited = FxHashSet::default();
+    while let Some((instance, depth)) = pending.pop() {
+        if instance == current_root {
+            return false;
+        }
+        if !visited.insert(instance) {
+            continue;
+        }
+        if visited.len() > 128 || depth >= 12 {
+            return false;
+        }
+        for &callee in tcx.preempt_direct_callees(instance) {
+            if callee == current_root {
+                return false;
+            }
+            if can_expand(callee) && !visited.contains(&callee) {
+                pending.push((callee, depth + 1));
+            }
+        }
+    }
+
+    tcx.preempt_mono_summary(drop_inst)
+        .flags
+        .contains(SummaryFlags::HAS_UNACQUIRED_RELEASE)
+}
+
+pub(crate) fn drop_ty_has_unacquired_release<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    current_instance: Instance<'tcx>,
+    summaries: &FxHashMap<Instance<'tcx>, PreemptSummary>,
+) -> bool {
+    if ty.is_trivially_preempt_guard_free()
+        || !ty.needs_drop(tcx, env)
+        || ty.preempt_ty_props(tcx).contains(PreemptTyProps::IS_REFCOUNT_WRAPPER)
+    {
+        return false;
+    }
+    let drop_inst = Instance::resolve_drop_glue(tcx, ty);
+    if drop_inst == current_instance {
+        return false;
+    }
+    lookup_drop_glue_has_unacquired_release(tcx, drop_inst, current_instance, summaries)
 }
 
 fn callback_instances<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<Instance<'tcx>> {
@@ -813,154 +968,4 @@ pub(crate) fn is_unit_or_unit_result<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> b
         }
         _ => false,
     }
-}
-
-fn rustc_intrinsic_requires_caller(name: &str) -> bool {
-    is_atomic_rmw(name)
-        || name == "atomic_fence"
-        || name.starts_with("atomic_load")
-        || name.starts_with("atomic_store")
-        || name.starts_with("atomic_singlethreadfence")
-        || name == "catch_unwind"
-        || name.starts_with("preempt_")
-        || name.starts_with("volatile_")
-        || name.starts_with("unaligned_volatile_")
-        || name == "nontemporal_store"
-        || matches!(
-            name,
-            "abort"
-                | "abort_immediate"
-                | "breakpoint"
-                | "resumable_breakpoint"
-                | "const_allocate"
-                | "const_deallocate"
-                | "const_make_global"
-                | "abstract_allocator_child_alloc"
-                | "abstract_allocator_child_dealloc"
-                | "va_arg"
-                | "va_copy"
-                | "va_end"
-                | "return_address"
-                | "autodiff"
-                | "offload"
-                | "offload_get_num_devices"
-                | "copy"
-                | "copy_nonoverlapping"
-                | "write_bytes"
-                | "raw_eq"
-                | "compare_bytes"
-                | "typed_swap_nonoverlapping"
-                | "read_via_copy"
-                | "write_via_move"
-                | "simd_gather"
-                | "simd_scatter"
-                | "simd_masked_load"
-                | "simd_masked_store"
-        )
-}
-
-pub(crate) fn is_pure_llvm_intrinsic<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    instance: Instance<'tcx>,
-) -> bool {
-    let Some(link_name) = tcx.codegen_fn_attrs(def_id).symbol_name else { return false };
-    let link_name = link_name.as_str();
-    if !link_name.starts_with("llvm.") || llvm_intrinsic_has_effect(link_name) {
-        return false;
-    }
-    let env = TypingEnv::fully_monomorphized();
-    let sig = tcx.instantiate_bound_regions_with_erased(instance.ty(tcx, env).fn_sig(tcx));
-    let output = sig.output();
-    sig.inputs().iter().chain(std::iter::once(&output)).all(|ty| {
-        !matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..)) && ty.is_preempt_value(tcx, env)
-    })
-}
-
-pub(crate) fn def_id_is_pure_intrinsic(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
-    if let Some(intrinsic) = tcx.intrinsic(def_id) {
-        if let ty::Intrinsic::Rustc(name) = intrinsic.name {
-            return !rustc_intrinsic_requires_caller(name.as_str());
-        }
-    }
-    if !tcx.is_foreign_item(def_id) {
-        return false;
-    }
-    let Some(link_name) = tcx.codegen_fn_attrs(def_id).symbol_name else { return false };
-    let link_name = link_name.as_str();
-    if !link_name.starts_with("llvm.") || llvm_intrinsic_has_effect(link_name) {
-        return false;
-    }
-    let sig = tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip().skip_binder();
-    let output = sig.output();
-    sig.inputs()
-        .iter()
-        .chain(std::iter::once(&output))
-        .all(|ty| !matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..)))
-}
-
-pub(crate) fn is_pure_register_intrinsic<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    def_id: DefId,
-    instance: Instance<'tcx>,
-) -> bool {
-    match instance.def {
-        ty::InstanceKind::LlvmIntrinsic(did) => is_pure_llvm_intrinsic(tcx, did, instance),
-        ty::InstanceKind::Intrinsic(did) if did == def_id => {
-            tcx.intrinsic(did).is_some_and(|intrinsic| {
-                matches!(intrinsic.name, ty::Intrinsic::Rustc(name)
-                    if name.as_str().starts_with("simd_")
-                        && !rustc_intrinsic_requires_caller(name.as_str()))
-            })
-        }
-        _ => false,
-    }
-}
-
-fn llvm_intrinsic_has_effect(link_name: &str) -> bool {
-    [
-        "fence",
-        "atomic",
-        "ldxr",
-        "stxr",
-        "trap",
-        "debugtrap",
-        "eh.",
-        "stacksave",
-        "stackrestore",
-        "coro.",
-        "setcsr",
-        "ldmxcsr",
-        "stmxcsr",
-        "pause",
-        "yield",
-        "wfe",
-        "wfi",
-        "sev",
-        "hint",
-        "prefetch",
-        "clflush",
-        "va_",
-        "frameaddress",
-        "returnaddress",
-        "sponentry",
-        "thread.pointer",
-        "wasm.memory",
-        "xsave",
-        "xrstor",
-        "readcyclecounter",
-        ".ld",
-        ".st",
-        "load",
-        "store",
-        "gather",
-        "scatter",
-        "memcpy",
-        "memmove",
-        "memset",
-        "assume",
-        "lifetime",
-    ]
-    .iter()
-    .any(|effect| link_name.contains(effect))
 }

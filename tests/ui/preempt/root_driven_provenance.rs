@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, SyncUnsafeCell};
 use std::ptr::NonNull;
-use std::sync::preempt::{check_poll_boundary_depth, clear_poison, depth};
+use std::sync::preempt::{check_poll_boundary_depth, depth};
 
 static mut GLOBAL_MUT: u64 = 10;
 static GLOBAL_CELL: SyncUnsafeCell<u64> = SyncUnsafeCell::new(20);
@@ -170,12 +170,14 @@ fn main() {
     assert_eq!(unsafe { GLOBAL_MUT }, 16);
     assert_eq!(check_poll_boundary_depth(), (0, false));
 
-    // 6. Indirect fn-pointer call to a function returning `UnknownRaw` poisons cleanly.
+    // 6. Indirect fn-pointer call returning a raw pointer marks it `UnknownRaw` in the
+    //    caller without poisoning, deferring cleanly when dereferenced.
     let indirect: fn() -> *mut u64 = get_global_mut_ptr;
     let p = indirect();
     assert!(!p.is_null());
-    assert!(check_poll_boundary_depth().1);
-    assert!(clear_poison());
+    assert_eq!(check_poll_boundary_depth(), (0, false));
+    let deref_depth = helper_deref_u64(p, 1);
+    assert!(deref_depth > 0);
     assert_eq!(check_poll_boundary_depth(), (0, false));
 
     // 7. Allocator-backed `Vec` and `Box<Cell<u64>>` stay preemptible.

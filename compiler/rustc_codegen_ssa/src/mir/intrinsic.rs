@@ -72,17 +72,17 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         diag_item: Symbol,
         llargs: &[Bx::Value],
         bb: BasicBlock,
-    ) {
+    ) -> Option<Bx::Value> {
         let tcx = bx.tcx();
         let Some(def_id) = tcx.get_diagnostic_item(diag_item) else {
-            return;
+            return None;
         };
         let instance = ty::Instance::mono(tcx, def_id);
         let fn_abi = bx.fn_abi_of_instance(instance, ty::List::empty());
         let fn_ty = bx.fn_decl_backend_type(fn_abi);
         let llfn = bx.get_fn_addr(instance, tcx.sess.pointer_authentication_functions());
         let funclet = self.funclet_for_bb(bb);
-        bx.call(
+        Some(bx.call(
             fn_ty,
             None,
             Some(fn_abi),
@@ -91,7 +91,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             llargs,
             funclet,
             Some(instance),
-        );
+        ))
     }
 
     /// In the `Fallback` case, returns the instance that should be called instead.
@@ -199,7 +199,6 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 | sym::caller_location
                 | sym::offload_get_num_devices
                 | sym::return_address
-                | sym::preempt_defer_exit
                 | sym::preempt_defer_poison
                 | sym::preempt_safepoint_poll
                 | sym::preempt_region_safe => {}
@@ -663,20 +662,23 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             }
 
             sym::preempt_defer_enter => {
-                if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
+                let token = if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
                     && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
                 {
-                    if bx.tcx().sess.opts.unstable_opts.preempt_emit_causes {
+                    let token = if bx.tcx().sess.opts.unstable_opts.preempt_emit_causes {
                         let cause =
                             bx.register_preempt_cause_site(span, self.instance, args[0].immediate());
-                        self.call_preempt_helper(bx, sym::preempt_compiler_enter, &[cause], bb);
+                        self.call_preempt_helper(bx, sym::preempt_compiler_enter, &[cause], bb)
                     } else {
-                        self.call_preempt_helper(bx, sym::preempt_compiler_enter_fast, &[], bb);
-                    }
+                        self.call_preempt_helper(bx, sym::preempt_compiler_enter_fast, &[], bb)
+                    };
                     let funclet = self.funclet_for_bb(bb);
                     bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Enter), funclet);
-                }
-                OperandValue::ZeroSized
+                    token.unwrap_or_else(|| bx.const_null(bx.backend_type(result_layout)))
+                } else {
+                    bx.const_null(bx.backend_type(result_layout))
+                };
+                OperandValue::Immediate(token)
             }
 
             sym::preempt_defer_exit => {
@@ -687,7 +689,12 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         let funclet = self.funclet_for_bb(bb);
                         bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Exit), funclet);
                     }
-                    self.call_preempt_helper(bx, sym::preempt_compiler_exit, &[], bb);
+                    let _ = self.call_preempt_helper(
+                        bx,
+                        sym::preempt_compiler_exit_with,
+                        &[args[0].immediate()],
+                        bb,
+                    );
                 }
                 OperandValue::ZeroSized
             }
@@ -696,7 +703,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 if bx.tcx().sess.opts.unstable_opts.preempt_mode.is_enabled()
                     && !bx.tcx().is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE)
                 {
-                    self.call_preempt_helper(bx, sym::preempt_compiler_poison, &[], bb);
+                    let _ = self.call_preempt_helper(bx, sym::preempt_compiler_poison, &[], bb);
                     {
                         let funclet = self.funclet_for_bb(bb);
                         bx.preempt_compiler_barrier(span, Some(PreemptMarkerKind::Poison), funclet);
@@ -713,7 +720,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         rustc_middle::ty::AtomicOrdering::SeqCst,
                         SynchronizationScope::SingleThread,
                     );
-                    self.call_preempt_helper(bx, sym::preempt_compiler_poll_point, &[], bb);
+                    let _ = self.call_preempt_helper(bx, sym::preempt_compiler_poll_point, &[], bb);
                     bx.atomic_fence(
                         rustc_middle::ty::AtomicOrdering::SeqCst,
                         SynchronizationScope::SingleThread,

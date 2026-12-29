@@ -5,7 +5,6 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/Lint.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
@@ -15,7 +14,6 @@
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
-#include "llvm/IR/CFG.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -137,107 +135,6 @@ bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind) {
   return true;
 }
 
-bool hasLoopInCFG(const Function &F) {
-  DenseMap<const BasicBlock *, uint8_t> Color;
-  SmallVector<std::pair<const BasicBlock *, const_succ_iterator>, 16> Stack;
-  for (const BasicBlock &BB : F) {
-    if (Color.lookup(&BB) != 0)
-      continue;
-    Color[&BB] = 1;
-    Stack.push_back({&BB, succ_begin(&BB)});
-    while (!Stack.empty()) {
-      auto &[Cur, It] = Stack.back();
-      if (It == succ_end(Cur)) {
-        Color[Cur] = 2;
-        Stack.pop_back();
-        continue;
-      }
-      const BasicBlock *Next = *It++;
-      uint8_t NextColor = Color.lookup(Next);
-      if (NextColor == 1)
-        return true;
-      if (NextColor == 0) {
-        Color[Next] = 1;
-        Stack.push_back({Next, succ_begin(Next)});
-      }
-    }
-  }
-  return false;
-}
-
-bool hasLoopOrNonIntrinsicCallImpl(
-    const Function &F, DenseMap<const Function *, bool> &Memo,
-    SmallPtrSetImpl<const Function *> &Visiting, unsigned Depth,
-    bool &HitBoundary) {
-  if (auto It = Memo.find(&F); It != Memo.end())
-    return It->second;
-  if (Depth >= 8 || !Visiting.insert(&F).second) {
-    HitBoundary = true;
-    return true;
-  }
-  bool LocalBoundary = false;
-  bool Result = hasLoopInCFG(F);
-  if (!Result) {
-    for (const BasicBlock &BB : F) {
-      for (const Instruction &I : BB) {
-        const auto *CB = dyn_cast<CallBase>(&I);
-        if (!CB || CB->isInlineAsm())
-          continue;
-        const Function *Callee = CB->getCalledFunction();
-        if (!Callee) {
-          Result = true;
-          break;
-        }
-        if (Callee->isIntrinsic())
-          continue;
-        // Children marked NoInline cannot be inlined into the caller anyway.
-        if (CB->isNoInline() || Callee->hasFnAttribute(Attribute::NoInline))
-          continue;
-        // Panic/abort paths (`noreturn`): allow declarations and loop-free
-        // definitions.
-        if (CB->doesNotReturn() || Callee->doesNotReturn()) {
-          if (Callee->isDeclaration())
-            continue;
-          if (hasLoopOrNonIntrinsicCallImpl(*Callee, Memo, Visiting, Depth + 1,
-                                            LocalBoundary)) {
-            Result = true;
-            break;
-          }
-          continue;
-        }
-        // Allow loop-free `rust-preempt-safe` leaf helpers (e.g.
-        // AtomicBool::load -> atomic_load).
-        if (!Callee->isDeclaration() &&
-            Callee->hasFnAttribute("rust-preempt-safe")) {
-          if (hasLoopOrNonIntrinsicCallImpl(*Callee, Memo, Visiting, Depth + 1,
-                                            LocalBoundary)) {
-            Result = true;
-            break;
-          }
-          continue;
-        }
-        Result = true;
-        break;
-      }
-      if (Result)
-        break;
-    }
-  }
-  Visiting.erase(&F);
-  if (!LocalBoundary)
-    Memo[&F] = Result;
-  else
-    HitBoundary = true;
-  return Result;
-}
-
-bool hasLoopOrNonIntrinsicCall(const Function &F,
-                               DenseMap<const Function *, bool> &Memo) {
-  SmallPtrSet<const Function *, 16> Visiting;
-  bool HitBoundary = false;
-  return hasLoopOrNonIntrinsicCallImpl(F, Memo, Visiting, 0, HitBoundary);
-}
-
 class PreemptSafePointSanitizePass
     : public PassInfoMixin<PreemptSafePointSanitizePass> {
   bool StripMarkers;
@@ -310,6 +207,7 @@ public:
 
     if (!IsSafe) {
       F.removeFnAttr("rust-preempt-safe");
+      F.removeFnAttr("rust-preempt-safe-leaf");
       Changed = true;
       if (SafeSection && F.getSection() == SafeSection) {
         F.setSection("");
@@ -1492,52 +1390,50 @@ extern "C" LLVMRustResult LLVMRustOptimize(
   if (EmitsAsyncSafepoints) {
     unsigned MarkerMDKind =
         TheModule->getContext().getMDKindID("rust.preempt.marker");
-    DenseMap<const Function *, bool> LoopOrNonIntrinsicCall;
     for (Function &F : *TheModule) {
       if (F.hasFnAttribute("rust-preempt-section-leaf")) {
         F.removeFnAttr("rust-preempt-safe");
+        F.removeFnAttr("rust-preempt-safe-leaf");
         F.removeFnAttr(Attribute::AlwaysInline);
         F.removeFnAttr(Attribute::InlineHint);
         F.addFnAttr(Attribute::NoInline);
       }
       if (F.isDeclaration() || !F.hasFnAttribute("rust-preempt-safe"))
         continue;
-      if (!isPreemptSafeInstructions(F, MarkerMDKind))
+      if (!isPreemptSafeInstructions(F, MarkerMDKind)) {
         F.removeFnAttr("rust-preempt-safe");
+        F.removeFnAttr("rust-preempt-safe-leaf");
+      }
     }
     for (Function &F : *TheModule) {
       if (F.isDeclaration())
         continue;
       bool CallerSafe = F.hasFnAttribute("rust-preempt-safe");
+      bool CallerSectionLeaf =
+          F.hasFnAttribute("rust-preempt-section-leaf");
       for (BasicBlock &BB : F) {
         for (Instruction &I : BB) {
-          if (auto *CB = dyn_cast<CallBase>(&I)) {
-            if (!CB->isInlineAsm()) {
-              Function *Callee = CB->getCalledFunction();
-              if (CallerSafe) {
-                if (!Callee ||
-                    (!Callee->isIntrinsic() &&
-                     !Callee->hasFnAttribute("rust-preempt-safe"))) {
-                  CB->removeFnAttr(Attribute::AlwaysInline);
-                  CB->setIsNoInline();
-                }
-              } else if (F.hasFnAttribute("rust-preempt-section-leaf") &&
-                         Callee && !Callee->isDeclaration() &&
-                         Callee->hasFnAttribute("rust-preempt-safe") &&
-                         !CB->isNoInline() &&
-                         !Callee->hasFnAttribute(Attribute::NoInline) &&
-                         !hasLoopOrNonIntrinsicCall(*Callee,
-                                                    LoopOrNonIntrinsicCall)) {
-                CB->addFnAttr(Attribute::AlwaysInline);
-              } else if (Callee && !Callee->isDeclaration() &&
-                         Callee->hasFnAttribute("rust-preempt-safe")) {
-                if (hasLoopOrNonIntrinsicCall(*Callee,
-                                              LoopOrNonIntrinsicCall)) {
-                  CB->removeFnAttr(Attribute::AlwaysInline);
-                  CB->setIsNoInline();
-                }
-              }
+          auto *CB = dyn_cast<CallBase>(&I);
+          if (!CB || CB->isInlineAsm())
+            continue;
+          Function *Callee = CB->getCalledFunction();
+          if (CallerSafe) {
+            if (!Callee ||
+                (!Callee->isIntrinsic() &&
+                 !Callee->hasFnAttribute("rust-preempt-safe"))) {
+              CB->removeFnAttr(Attribute::AlwaysInline);
+              CB->setIsNoInline();
             }
+          } else if (CallerSectionLeaf && Callee && !Callee->isDeclaration() &&
+                     Callee->hasFnAttribute("rust-preempt-safe-leaf") &&
+                     !CB->isNoInline() &&
+                     !Callee->hasFnAttribute(Attribute::NoInline)) {
+            CB->addFnAttr(Attribute::AlwaysInline);
+          } else if (Callee && !Callee->isDeclaration() &&
+                     Callee->hasFnAttribute("rust-preempt-safe") &&
+                     !Callee->hasFnAttribute("rust-preempt-safe-leaf")) {
+            CB->removeFnAttr(Attribute::AlwaysInline);
+            CB->setIsNoInline();
           }
         }
       }
