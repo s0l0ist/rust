@@ -5,7 +5,7 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::query::Providers;
 use rustc_middle::middle::preempt::PreemptTyProps;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, EarlyBinder, Ty, TyCtxt, TypingEnv};
 use rustc_span::{sym, DUMMY_SP};
 use rustc_trait_selection::traits;
 
@@ -124,6 +124,23 @@ const MODE_NON_SEND_SHARED_REF: u8 = 1 << 3;
 const MODE_ALL: u8 =
     MODE_OWNS_DYN | MODE_PTR_OR_REF | MODE_FN_PTR | MODE_NON_SEND_SHARED_REF;
 
+fn push_coroutine_witness_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+    args: ty::GenericArgs<'tcx>,
+    todo: u8,
+    pending: &mut Vec<(Ty<'tcx>, u8)>,
+) {
+    if let Some(witness) = tcx.mir_coroutine_witnesses(def_id) {
+        for field_ty in &witness.field_tys {
+            pending.push((
+                EarlyBinder::bind(tcx, field_ty.ty).instantiate(tcx, args).skip_norm_wip(),
+                todo,
+            ));
+        }
+    }
+}
+
 fn set_mode_props(props: &mut PreemptTyProps, remaining: &mut u8, mask: u8) {
     if mask & MODE_OWNS_DYN != 0 {
         props.insert(PreemptTyProps::OWNS_DYN);
@@ -215,13 +232,21 @@ fn preempt_ty_walk_structural<'tcx>(
                     pending.push((elem, todo));
                 }
             }
-            ty::Closure(_, args) | ty::Coroutine(_, args) | ty::CoroutineClosure(_, args) => {
-                let child_mode = todo & (MODE_PTR_OR_REF | MODE_FN_PTR);
-                if child_mode != 0 {
-                    for arg_ty in args.types() {
-                        pending.push((arg_ty, child_mode));
-                    }
-                }
+            ty::Closure(_, args) => {
+                pending.push((args.as_closure().tupled_upvars_ty(), todo));
+            }
+            ty::CoroutineClosure(_, args) => {
+                pending.push((args.as_coroutine_closure().tupled_upvars_ty(), todo));
+            }
+            ty::Coroutine(def_id, args) => {
+                pending.push((args.as_coroutine().tupled_upvars_ty(), todo));
+                push_coroutine_witness_types(tcx, def_id, args, todo, &mut pending);
+            }
+            ty::CoroutineWitness(def_id, args) => {
+                push_coroutine_witness_types(tcx, def_id, args, todo, &mut pending);
+            }
+            ty::UnsafeBinder(inner) => {
+                pending.push((tcx.instantiate_bound_regions_with_erased(inner.into()), todo));
             }
             ty::Adt(adt, args) => {
                 if adt.is_phantom_data() {
@@ -251,9 +276,6 @@ fn preempt_ty_walk_structural<'tcx>(
                 if is_non_null || is_raw_waker_vtable {
                     field_mode &= !MODE_FN_PTR;
                 }
-                if adt.is_union() {
-                    field_mode &= !MODE_NON_SEND_SHARED_REF;
-                }
                 field_mode &= remaining;
                 if field_mode != 0 {
                     for field in adt.all_fields() {
@@ -269,7 +291,16 @@ fn preempt_ty_walk_structural<'tcx>(
                     }
                 }
             }
-            _ => {}
+            ty::View(adt, args, _) => pending.push((Ty::new_adt(tcx, adt, args), todo)),
+            ty::Alias(..) => match tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(cur)) {
+                Ok(normalized) if normalized != cur => pending.push((normalized, todo)),
+                _ => set_mode_props(&mut props, &mut remaining, todo),
+            },
+            ty::Param(..)
+            | ty::Bound(..)
+            | ty::Placeholder(..)
+            | ty::Infer(..)
+            | ty::Error(..) => set_mode_props(&mut props, &mut remaining, todo),
         }
         if remaining == 0 {
             break;

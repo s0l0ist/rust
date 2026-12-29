@@ -1,7 +1,8 @@
-#![feature(preempt, preempt_uninstrumented, cell_leak)]
+#![feature(preempt, preempt_uninstrumented, cell_leak, mapped_lock_guards)]
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::mem::{self, ManuallyDrop};
 use std::ops::{Deref, DerefMut};
@@ -871,6 +872,11 @@ const CASES: &[Case] = &[
     ("target", "Phase-B", "INV-C1", "catch-unwind-inside-deferred-region", c1_catch_unwind_inside_deferred_region),
     ("target", "Phase-C", "INV-L1", "oncelock-lazylock-loop-preemptible", l1_oncelock_lazylock_loop_preemptible),
     ("target", "Phase-C", "INV-L1", "pure-mutual-recursion-converges-preemptible", l1_pure_mutual_recursion_converges_preemptible),
+    ("target", "Phase-B", "INV-S2", "custom-guard-and-tls-in-generic-containers", s2_custom_guard_and_tls_in_generic_containers),
+    ("target", "Phase-B", "INV-S2", "mem-swap-replace-take-and-ptr-replace-guard", s2_mem_swap_replace_take_and_ptr_replace_guard),
+    ("target", "Phase-B", "INV-C1", "forget-closure-coroutine-capturing-dyn-any", c1_forget_closure_coroutine_capturing_dyn_any),
+    ("target", "Phase-C", "INV-L2", "mapped-mutex-rwlock-and-custom-guard-no-false-poison", l2_mapped_mutex_rwlock_and_custom_guard_no_false_poison),
+    ("target", "Phase-B", "INV-R6", "cancelled-async-coroutine-guard-drop", r6_cancelled_async_coroutine_guard_drop),
 ];
 
 fn main() {
@@ -1471,5 +1477,287 @@ fn l1_pure_mutual_recursion_converges_preemptible() {
         max_depth, 0,
         "10-node pure mutually recursive SCC must converge to Preemptible at depth 0"
     );
+    expect_clean();
+}
+
+// ---------------------------------------------------------------------------
+// Schema v18 systemic expansion cases (relational arg-to-arg container and
+// swap/replace transfer, closure/coroutine TyKind dyn-capture tracking,
+// unwind-free ManuallyDrop mapped-guard transfers, and cancelled async
+// coroutine guard cleanup).
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn s2_custom_guard_and_tls_in_generic_containers() {
+    let lock = MyMutex::new(1_u64);
+    {
+        let mut map: HashMap<u64, MyMutexGuard<'_, u64>> = HashMap::new();
+        map.insert(1, lock.lock());
+        let (_, d) = probe_depth_unrelated(1);
+        if deferred() {
+            assert!(d > 0, "HashMap::insert with custom guard must keep map deferred");
+        }
+        drop(map);
+        expect_clean();
+    }
+    {
+        let mut vec: Vec<MyMutexGuard<'_, u64>> = Vec::new();
+        vec.push(lock.lock());
+        let (_, d) = probe_depth_unrelated(2);
+        if deferred() {
+            assert!(d > 0, "Vec::push with custom guard must keep vec deferred");
+        }
+        drop(vec);
+        expect_clean();
+    }
+    {
+        let mut dq: VecDeque<MyMutexGuard<'_, u64>> = VecDeque::new();
+        dq.push_back(lock.lock());
+        let (_, d) = probe_depth_unrelated(3);
+        if deferred() {
+            assert!(d > 0, "VecDeque::push_back with custom guard must keep deque deferred");
+        }
+        drop(dq);
+        expect_clean();
+    }
+    {
+        let mut vec: Vec<*const Cell<u64>> = Vec::new();
+        vec.push(TLS_CELL.with(|cell| cell as *const Cell<u64>));
+        let (_, d) = probe_depth_unrelated(4);
+        if deferred() {
+            assert!(d > 0, "Vec::push with TLS pointer must keep vec deferred");
+        }
+        let _ = std::hint::black_box(vec.len());
+        drop(vec);
+        expect_clean();
+    }
+    {
+        let mut map: HashMap<u64, *const Cell<u64>> = HashMap::new();
+        map.insert(7, TLS_CELL.with(|cell| cell as *const Cell<u64>));
+        let (_, d) = probe_depth_unrelated(5);
+        if deferred() {
+            assert!(d > 0, "HashMap::insert with TLS pointer must keep map deferred");
+        }
+        let _ = std::hint::black_box(map.len());
+        drop(map);
+        expect_clean();
+    }
+}
+
+#[inline(never)]
+fn s2_mem_swap_replace_take_and_ptr_replace_guard() {
+    let lock = MyMutex::new(1_u64);
+    {
+        let mut a: Option<MyMutexGuard<'_, u64>> = Some(lock.lock());
+        let mut b: Option<MyMutexGuard<'_, u64>> = None;
+        mem::swap(&mut a, &mut b);
+        drop(a);
+        let (_, d) = probe_depth_unrelated(10);
+        if deferred() {
+            assert!(d > 0, "mem::swap must transfer custom guard deferral to target");
+        }
+        drop(b);
+        expect_clean();
+    }
+    {
+        let mut slot: Option<MyMutexGuard<'_, u64>> = None;
+        let old = mem::replace(&mut slot, Some(lock.lock()));
+        drop(old);
+        let (_, d) = probe_depth_unrelated(11);
+        if deferred() {
+            assert!(d > 0, "mem::replace must transfer custom guard deferral to slot");
+        }
+        drop(slot);
+        expect_clean();
+    }
+    {
+        let mut slot: Option<MyMutexGuard<'_, u64>> = None;
+        let old = unsafe { ptr::replace(&mut slot, Some(lock.lock())) };
+        drop(old);
+        let (_, d) = probe_depth_unrelated(12);
+        if deferred() {
+            assert!(d > 0, "ptr::replace must transfer custom guard deferral to slot");
+        }
+        drop(slot);
+        expect_clean();
+    }
+    {
+        let mut slot: Option<MyMutexGuard<'_, u64>> = Some(lock.lock());
+        let taken = mem::take(&mut slot);
+        let (_, d1) = probe_depth_unrelated(13);
+        if deferred() {
+            assert!(d1 > 0, "mem::take must preserve deferral on taken guard");
+        }
+        drop(taken);
+        let (_, d2) = probe_depth_unrelated(14);
+        assert_eq!(d2, 0, "mem::take must leave cleared None slot at depth 0 after taken drops");
+        drop(slot);
+        expect_clean();
+    }
+}
+
+#[inline(never)]
+fn forget_closure_of_arg_dyn(hidden: Box<dyn Any>) {
+    let clos = move || {
+        let _ = &hidden;
+    };
+    mem::forget(clos);
+}
+
+#[inline(never)]
+fn forget_coroutine_of_arg_dyn(hidden: Box<dyn Any>) {
+    let fut = async move {
+        let _ = &hidden;
+    };
+    mem::forget(fut);
+}
+
+#[inline(never)]
+fn forget_async_closure_of_arg_dyn(hidden: Box<dyn Any>) {
+    let clos = async move || {
+        let _ = &hidden;
+    };
+    mem::forget(clos);
+}
+
+#[inline(never)]
+fn forget_noncapturing_dyn_sig_closure() {
+    let owned_label = String::from("benign");
+    let clos = move |_arg: Box<dyn Any>| {
+        let _ = &owned_label;
+    };
+    mem::forget(clos);
+}
+
+fn c1_forget_closure_coroutine_capturing_dyn_any() {
+    forget_closure_of_arg_dyn(Box::new(1_u64));
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+
+    forget_coroutine_of_arg_dyn(Box::new(2_u64));
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+
+    forget_async_closure_of_arg_dyn(Box::new(3_u64));
+    expect_poison();
+    let _ = clear_poison();
+    expect_clean();
+
+    forget_noncapturing_dyn_sig_closure();
+    expect_clean();
+}
+
+struct MappedMyGuard<'a, U> {
+    lock: &'a MyMutex<u64>,
+    data: *mut U,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+impl<U> Deref for MappedMyGuard<'_, U> {
+    type Target = U;
+    fn deref(&self) -> &U {
+        unsafe { &*self.data }
+    }
+}
+impl<U> Drop for MappedMyGuard<'_, U> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+#[inline(never)]
+fn map_my_guard<'a>(orig: MyMutexGuard<'a, u64>) -> MappedMyGuard<'a, u64> {
+    let data = orig.lock.value.get();
+    let orig = ManuallyDrop::new(orig);
+    MappedMyGuard { lock: orig.lock, data, _not_send: std::marker::PhantomData }
+}
+
+#[inline(never)]
+fn leak_one_keep_one<'a>(
+    a: std::sync::MutexGuard<'a, u64>,
+    b: std::sync::MutexGuard<'a, u64>,
+) -> std::sync::MutexGuard<'a, u64> {
+    let _ = ManuallyDrop::new(a);
+    b
+}
+
+fn l2_mapped_mutex_rwlock_and_custom_guard_no_false_poison() {
+    let m = Mutex::new((10_u64, 20_u64));
+    {
+        let g = std::sync::MutexGuard::map(m.lock().unwrap(), |pair| &mut pair.0);
+        let (_, d) = probe_depth_unrelated(*g);
+        if deferred() {
+            assert!(d > 0, "MappedMutexGuard must stay deferred while held");
+        }
+        drop(g);
+        expect_clean();
+    }
+    {
+        let g = std::sync::MutexGuard::filter_map(m.lock().unwrap(), |pair| Some(&mut pair.1))
+            .ok()
+            .unwrap();
+        let (_, d) = probe_depth_unrelated(*g);
+        if deferred() {
+            assert!(d > 0, "filter_map MappedMutexGuard must stay deferred while held");
+        }
+        drop(g);
+        expect_clean();
+    }
+    let rw = RwLock::new((30_u64, 40_u64));
+    {
+        let g = std::sync::RwLockWriteGuard::map(rw.write().unwrap(), |pair| &mut pair.0);
+        let (_, d) = probe_depth_unrelated(*g);
+        if deferred() {
+            assert!(d > 0, "MappedRwLockWriteGuard must stay deferred while held");
+        }
+        drop(g);
+        expect_clean();
+    }
+    let custom = MyMutex::new(50_u64);
+    {
+        let g = map_my_guard(custom.lock());
+        let (_, d) = probe_depth_unrelated(*g);
+        if deferred() {
+            assert!(d > 0, "custom mapped guard must stay deferred while held");
+        }
+        drop(g);
+        expect_clean();
+    }
+    // Negative adversarial control: ManuallyDrop of an unreturned guard must still poison.
+    let poisoned = std::thread::spawn(|| {
+        let m1 = Box::leak(Box::new(Mutex::new(1_u64)));
+        let m2 = Mutex::new(2_u64);
+        let kept = leak_one_keep_one(m1.lock().unwrap(), m2.lock().unwrap());
+        drop(kept);
+        check_poll_boundary_depth().1
+    })
+    .join()
+    .unwrap();
+    if deferred() {
+        assert!(poisoned, "ManuallyDrop of an unreturned guard must still poison");
+    }
+    expect_clean();
+}
+
+fn r6_cancelled_async_coroutine_guard_drop() {
+    let lock = MyMutex::new(99_u64);
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(async {
+        let _guard = lock.lock();
+        YieldOnce(false).await;
+    });
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    let (_, d_susp) = probe_depth_unrelated(88);
+    if deferred() {
+        assert!(d_susp > 0, "suspended coroutine holding custom guard must defer caller");
+    }
+    drop(fut);
+    expect_clean();
+    // Verify the cancelled coroutine released the underlying lock.
+    let reacquired = lock.lock();
+    assert_eq!(*reacquired, 99);
+    drop(reacquired);
     expect_clean();
 }

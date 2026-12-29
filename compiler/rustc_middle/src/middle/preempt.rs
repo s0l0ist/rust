@@ -13,7 +13,7 @@ use crate::ty::{self, Ty, TyCtxt};
 /// Incremented whenever `PreemptSummary` layout or preemption incremental
 /// semantics change so local builds without a git commit hash cleanly
 /// invalidate stale `dep-graph.bin` caches when `-Zpreempt-mode` is enabled.
-pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 17;
+pub const PREEMPT_SUMMARY_SCHEMA_VERSION: u32 = 18;
 
 pub fn instance_stable_key<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Fingerprint {
     tcx.with_stable_hashing_context(|mut hcx| {
@@ -328,6 +328,8 @@ pub struct PreemptSummary {
     pub tls_args_mask: u64,
     pub unknown_raw_args_mask: u64,
     pub arg_to_ret_mask: u64,
+    /// Bit `(dst_arg * 8 + src_arg)` means `src_arg` may be stored into mutable carrier `dst_arg`.
+    pub arg_to_arg_matrix: u64,
     pub diagnostic_cause: DiagnosticCause,
 }
 
@@ -342,8 +344,26 @@ impl PreemptSummary {
             tls_args_mask: 0,
             unknown_raw_args_mask: 0,
             arg_to_ret_mask: 0,
+            arg_to_arg_matrix: 0,
             diagnostic_cause: DiagnosticCause::unknown(),
         }
+    }
+
+    #[inline]
+    pub const fn arg_to_arg_bit(dst_arg: usize, src_arg: usize) -> u64 {
+        if dst_arg < 8 && src_arg < 8 { 1u64 << (dst_arg * 8 + src_arg) } else { 0 }
+    }
+
+    #[inline]
+    pub const fn arg_to_arg_sources(self, dst_arg: usize) -> u8 {
+        if dst_arg < 8 { ((self.arg_to_arg_matrix >> (dst_arg * 8)) & 0xff) as u8 } else { 0 }
+    }
+
+    #[inline]
+    pub const fn arg_flows_to_arg(self, src_arg: usize, dst_arg: usize) -> bool {
+        dst_arg < 8
+            && src_arg < 8
+            && (self.arg_to_arg_matrix & Self::arg_to_arg_bit(dst_arg, src_arg)) != 0
     }
 
     #[inline]
@@ -425,6 +445,7 @@ impl PreemptSummary {
             tls_args_mask: self.tls_args_mask | other.tls_args_mask,
             unknown_raw_args_mask: self.unknown_raw_args_mask | other.unknown_raw_args_mask,
             arg_to_ret_mask: self.arg_to_ret_mask | other.arg_to_ret_mask,
+            arg_to_arg_matrix: self.arg_to_arg_matrix | other.arg_to_arg_matrix,
             diagnostic_cause: self.diagnostic_cause.merge(other.diagnostic_cause),
         }
     }

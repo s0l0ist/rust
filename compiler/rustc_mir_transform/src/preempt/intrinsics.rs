@@ -34,7 +34,7 @@ pub(crate) fn ptr_copy_transfer(tcx: TyCtxt<'_>, def_id: DefId) -> Option<PtrCop
         "copy" | "copy_nonoverlapping" => {
             PtrCopyTransfer::SrcToDst { src: 0, dst: 1 }
         }
-        "write" | "write_unaligned" | "write_volatile" => {
+        "write" | "write_unaligned" | "write_volatile" | "replace" => {
             PtrCopyTransfer::SrcToDst { src: 1, dst: 0 }
         }
         "swap" | "swap_nonoverlapping" => PtrCopyTransfer::Bidirectional { a: 0, b: 1 },

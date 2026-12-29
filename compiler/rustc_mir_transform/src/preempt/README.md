@@ -1,8 +1,8 @@
 # Deferred Hard Preemption Architecture
 
-This document records the deferred hard preemption architecture at summary schema v17 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
+This document records the deferred hard preemption architecture at summary schema v18 in this experimental Rust toolchain fork. It covers the canonical type queries, monomorphized MIR summaries and analysis, LLVM safepoint handling, safe-loop outlining, and runtime deferral state.
 
-The formal 25-invariant soundness and liveness catalog (including the exhaustive 110-variant compiler enum coverage tables across 13 enums, the 22-row safety and liveness duality table, and documented soundness boundaries) lives alongside this file in [INVARIANTS.md](INVARIANTS.md), and the tracked executable combinatorial matrix lives in `tests/run-make/preempt-invariant-matrix/`.
+The formal 25-invariant soundness and liveness catalog (including the exhaustive 140-variant compiler enum coverage tables across 14 enums, the 22-row safety and liveness duality table, and documented soundness boundaries) lives alongside this file in [INVARIANTS.md](INVARIANTS.md), and the tracked executable combinatorial matrix lives in `tests/run-make/preempt-invariant-matrix/`.
 
 ## 1. Design Overview
 
@@ -18,9 +18,9 @@ The analysis fails closed when metadata or effects are uncertain. It classifies 
 
 `Ty::is_preempt_send` in `compiler/rustc_middle/src/ty/util.rs` performs the canonical preemption-specific `Send` check. It handles trivial types directly, rejects raw pointers, and uses the cached trait query for other types after erasing and anonymizing regions. `Ty::preempt_ty_props` also erases and anonymizes regions before using the cached property query. These queries centralize type facts consumed by MIR analysis.
 
-## 3. Summary Schema v17
+## 3. Summary Schema v18
 
-`PREEMPT_SUMMARY_SCHEMA_VERSION` is `17`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, MIR-driven trampoline callback resolution, coroutine-isolated `SyncTarget` and promoted-guard `Drop` pairing, projected out-parameter and `CoroutineClosure` tracking, compound constant allocation scanning, exhaustive `InstanceKind` / `ShimKind` indirect wrapping, `TailCall` obligation transfer, `unnamed_addr` linker ICF isolation, and preemption analysis semantics that affect incremental state.
+`PREEMPT_SUMMARY_SCHEMA_VERSION` is `18`. The version covers changes to summary layout, generalized static `SectionLeaf` classification, MIR-driven trampoline callback resolution, coroutine-isolated `SyncTarget` and promoted-guard `Drop` pairing, projected out-parameter and `CoroutineClosure` tracking, compound constant allocation scanning, exhaustive `InstanceKind` / `ShimKind` indirect wrapping, `TailCall` obligation transfer, `unnamed_addr` linker ICF isolation, compositional relational `arg_to_arg_matrix` flow, unwind-free `ManuallyDrop` guard ownership transfer, exhaustive `TyKind` structural walks, LLVM `MemIntrinsic` / `IndirectBr` rejection, and preemption analysis semantics that affect incremental state.
 
 `PreemptSummary` is an orthogonal product lattice. Its fields represent independent dimensions, and `PreemptSummary::join` combines them component by component.
 
@@ -33,6 +33,7 @@ The analysis fails closed when metadata or effects are uncertain. It classifies 
 | `tls_args_mask` | Arguments that may carry a TLS-derived obligation |
 | `unknown_raw_args_mask` | Arguments with unresolved raw-pointer provenance |
 | `arg_to_ret_mask` | Arguments that can flow into the return value |
+| `arg_to_arg_matrix` | 8x8 bit-matrix of arguments that can flow into mutable carrier arguments |
 | `diagnostic_cause` | Opaque diagnostic-only cause label |
 
 `FnRole` and `BodyEffect` join by their ordered severity. `SummaryFlags` and argument masks join by bitwise union. `DiagnosticCause` merges deterministically and remains separate from soundness decisions. The flags include `HAS_UNACQUIRED_RELEASE` for behavioral release evidence and `HAS_LOOP_OR_OPAQUE_CALL` for LLVM safe-leaf selection.

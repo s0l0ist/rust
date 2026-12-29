@@ -378,6 +378,7 @@ mod tests {
                 tls_args_mask: masks[(i as usize * 3 + 1) % masks.len()],
                 unknown_raw_args_mask: masks[(i as usize * 2 + 2) % masks.len()],
                 arg_to_ret_mask: masks[(i as usize * 4 + 3) % masks.len()],
+                arg_to_arg_matrix: (i as u64).wrapping_mul(0x0101_0101_0101_0101),
                 diagnostic_cause: DiagnosticCause::new(CAUSES[i as usize % CAUSES.len()]),
             });
         }
@@ -393,13 +394,40 @@ mod tests {
         let summaries = product_samples();
         for &a in &summaries {
             assert_eq!(a.join(a), a);
+            assert_eq!(a.join(a).arg_to_arg_matrix, a.arg_to_arg_matrix);
             for &b in &summaries {
-                assert_eq!(a.join(b), b.join(a));
+                let joined = a.join(b);
+                assert_eq!(joined, b.join(a));
+                assert_eq!(joined.arg_to_arg_matrix, a.arg_to_arg_matrix | b.arg_to_arg_matrix);
+                assert_eq!(a.arg_to_arg_matrix & !joined.arg_to_arg_matrix, 0);
+                assert_eq!(b.arg_to_arg_matrix & !joined.arg_to_arg_matrix, 0);
                 for &c in &summaries {
                     assert_eq!(a.join(b).join(c), a.join(b.join(c)));
                 }
             }
         }
+    }
+
+    #[test]
+    fn arg_to_arg_matrix_helpers_and_join() {
+        let dst = 3;
+        let src = 5;
+        let bit = PreemptSummary::arg_to_arg_bit(dst, src);
+        let summary = PreemptSummary { arg_to_arg_matrix: bit, ..PreemptSummary::default() };
+
+        assert_eq!(bit, 1u64 << (dst * 8 + src));
+        assert_eq!(PreemptSummary::arg_to_arg_bit(8, 0), 0);
+        assert_eq!(PreemptSummary::arg_to_arg_bit(0, 8), 0);
+        assert_eq!(summary.arg_to_arg_sources(dst), 1 << src);
+        assert_eq!(summary.arg_to_arg_sources(8), 0);
+        assert!(summary.arg_flows_to_arg(src, dst));
+        assert!(!summary.arg_flows_to_arg(dst, src));
+        assert!(!summary.arg_flows_to_arg(8, dst));
+        assert!(!summary.arg_flows_to_arg(src, 8));
+
+        let other_bit = PreemptSummary::arg_to_arg_bit(1, 2);
+        let other = PreemptSummary { arg_to_arg_matrix: other_bit, ..PreemptSummary::default() };
+        assert_eq!(summary.join(other).arg_to_arg_matrix, bit | other_bit);
     }
 
     #[test]
@@ -414,6 +442,7 @@ mod tests {
             guard_args_mask: 0b0101,
             tls_args_mask: 0b1010,
             unknown_raw_args_mask: 0b1000,
+            arg_to_arg_matrix: 0x0000_0000_0000_8040,
             ..PreemptSummary::default()
         };
         let baseline = compose_direct_call(summary);
@@ -424,6 +453,7 @@ mod tests {
         for cause in CAUSES {
             let with_cause = PreemptSummary {
                 diagnostic_cause: DiagnosticCause::new(cause),
+                arg_to_arg_matrix: summary.arg_to_arg_matrix,
                 ..summary
             };
             assert_eq!(
@@ -447,9 +477,14 @@ mod tests {
             SummaryFlags::RETURNS_TLS_ORIGIN,
         ];
         for flag in independent_flags {
-            let plain = PreemptSummary { flags: flag, ..PreemptSummary::default() };
+            let plain = PreemptSummary {
+                flags: flag,
+                arg_to_arg_matrix: 0x0000_0000_0000_0040,
+                ..PreemptSummary::default()
+            };
             let self_poison = PreemptSummary {
                 flags: flag.union(SummaryFlags::SELF_EMITS_POISON),
+                arg_to_arg_matrix: plain.arg_to_arg_matrix,
                 ..plain
             };
             assert_eq!(
@@ -479,6 +514,7 @@ mod tests {
                 poison_boundary,
                 PreemptSummary {
                     flags: plain_boundary.flags.union(SummaryFlags::SELF_EMITS_POISON),
+                    arg_to_arg_matrix: plain_boundary.arg_to_arg_matrix,
                     ..plain_boundary
                 }
             );
@@ -487,10 +523,12 @@ mod tests {
 
         let guard_args = PreemptSummary {
             guard_args_mask: 0b101,
+            arg_to_arg_matrix: 0x0000_0000_0000_0201,
             ..PreemptSummary::default()
         };
         let poison_guard_args = PreemptSummary {
             flags: SummaryFlags::SELF_EMITS_POISON,
+            arg_to_arg_matrix: guard_args.arg_to_arg_matrix,
             ..guard_args
         };
         assert_eq!(
@@ -520,6 +558,7 @@ mod tests {
             poison_boundary,
             PreemptSummary {
                 flags: plain_boundary.flags.union(SummaryFlags::SELF_EMITS_POISON),
+                arg_to_arg_matrix: plain_boundary.arg_to_arg_matrix,
                 ..plain_boundary
             }
         );
@@ -527,6 +566,7 @@ mod tests {
         let mixed = PreemptSummary {
             flags: SummaryFlags::RETURNS_GUARD,
             tls_args_mask: 0b1100,
+            arg_to_arg_matrix: 0x0000_0000_0000_0102,
             ..PreemptSummary::default()
         };
         let effect = compose_direct_call(mixed);
@@ -584,6 +624,7 @@ mod tests {
                                 flags,
                                 guard_args_mask,
                                 tls_args_mask,
+                                arg_to_arg_matrix: 0x0000_0000_0000_0001,
                                 ..PreemptSummary::default()
                             };
                             let direct = compose_direct_call(summary);
@@ -641,6 +682,7 @@ mod tests {
                 .union(SummaryFlags::RETURNS_TLS_VALUE)
                 .union(SummaryFlags::SELF_EMITS_POISON),
             tls_args_mask: 0b0001,
+            arg_to_arg_matrix: 0x0000_0000_0000_0002,
             ..PreemptSummary::default()
         };
         let composed = compose_callback_into_boundary(
@@ -661,21 +703,25 @@ mod tests {
     #[test]
     fn trampoline_mapped_arg_masks_project_exact_parameter_bits() {
         let base = PreemptSummary::boundary();
+        let current_matrix = PreemptSummary::arg_to_arg_bit(2, 1);
+        let current = PreemptSummary { arg_to_arg_matrix: current_matrix, ..base };
         let poll_summary = PreemptSummary {
             guard_args_mask: 0b0001,
             tls_args_mask: 0b0010,
+            arg_to_arg_matrix: 0x0000_0000_0000_0004,
             ..PreemptSummary::default()
         };
         let flow = CallbackFlow::mapped(poll_summary, &[0b0001, 0], 0b0010, 0, true);
         let composed = compose_callback_into_boundary(
             base,
-            base,
+            current,
             CallbackBoundaryKind::Trampoline,
             poll_summary,
             flow,
         );
         assert_eq!(composed.guard_args_mask, 0b0001);
         assert_eq!(composed.tls_args_mask, 0);
+        assert_eq!(composed.arg_to_arg_matrix, current_matrix);
         assert!(composed.flags.contains(SummaryFlags::RETURNS_TLS_ORIGIN));
     }
 }

@@ -117,6 +117,9 @@ pub(super) struct AnalysisState<'tcx> {
     pub(super) tail_call_requires_caller_deferral: bool,
     pub(super) guard_args_mask: u64,
     pub(super) tls_args_mask: u64,
+    pub(super) arg_to_arg_matrix: u64,
+    pub(super) manually_drop_guard_sites: Vec<(BasicBlock, Local, u64)>,
+    pub(super) non_manually_drop_poison: DenseBitSet<BasicBlock>,
     pub(super) stores_arg_to_upvar: bool,
     pub(super) unknown_raw_args_mask: u64,
     pub(super) body_cause: DeferralCauseKind,
@@ -286,6 +289,9 @@ impl<'tcx> AnalysisState<'tcx> {
             tail_call_requires_caller_deferral: false,
             guard_args_mask: 0,
             tls_args_mask: 0,
+            arg_to_arg_matrix: 0,
+            manually_drop_guard_sites: Vec::new(),
+            non_manually_drop_poison: DenseBitSet::new_empty(blocks),
             stores_arg_to_upvar: false,
             unknown_raw_args_mask: 0,
             body_cause: DeferralCauseKind::Unknown,
@@ -303,6 +309,11 @@ impl<'tcx> AnalysisState<'tcx> {
     ) -> bool {
         DropReleaseCache::new(&self.drop_release_cache)
             .drop_ty_has_unacquired_release(tcx, env, ty, instance, summaries)
+    }
+
+    pub(super) fn record_poison(&mut self, bb: BasicBlock) {
+        self.poison.insert(bb);
+        self.non_manually_drop_poison.insert(bb);
     }
 }
 
@@ -387,13 +398,13 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
                         || !has_return
                         || matches!(block.terminator.kind, TerminatorKind::Return))
                 {
-                    analysis.poison.insert(bb);
+                    analysis.record_poison(bb);
                 }
             }
         } else {
             for (bb, block) in body.basic_blocks.iter_enumerated() {
                 if matches!(block.terminator.kind, TerminatorKind::Return) {
-                    analysis.poison.insert(bb);
+                    analysis.record_poison(bb);
                     mark_local!(analysis, bb, DeferralCauseKind::OpaqueIndirectCall, body.span);
                 }
             }
@@ -401,6 +412,128 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
     }
 
     super::provenance::propagate_body_fixed_point(tcx, env, instance, body, summaries, &mut analysis);
+
+    let return_ty = body.return_ty();
+    if !return_ty.is_preempt_guard_free(tcx, env)
+        || analysis.drop_ty_has_unacquired_release(tcx, env, return_ty, instance, summaries)
+    {
+        let mut manually_drop_blocks = DenseBitSet::new_empty(block_count);
+        for &(bb, _, _) in &analysis.manually_drop_guard_sites {
+            manually_drop_blocks.insert(bb);
+        }
+        for bb in manually_drop_blocks.iter() {
+            if analysis.non_manually_drop_poison.contains(bb)
+                || super::provenance::block_has_unwind_on_return_path(tcx, body, bb)
+            {
+                continue;
+            }
+            let sites_are_transferred = analysis
+                .manually_drop_guard_sites
+                .iter()
+                .filter(|(site_bb, _, _)| *site_bb == bb)
+                .all(|(_, _, source_mask)| {
+                    *source_mask != 0
+                        && (*source_mask & analysis.domains.arg_dep_masks[RETURN_PLACE]) != 0
+                });
+            if sites_are_transferred {
+                analysis.poison.remove(bb);
+            }
+        }
+    }
+
+    // Detect owned `!PreemptGuardFree` parameters silently dropped by MIR DCE
+    // (such as `-O2` eliminating `let _ = ManuallyDrop::new(guard_param);`).
+    let has_normal_return = body.basic_blocks.iter().any(|block| {
+        !block.is_cleanup
+            && matches!(block.terminator.kind, TerminatorKind::Return | TerminatorKind::TailCall { .. })
+    });
+    if has_normal_return && !tcx.is_diagnostic_item(sym::mem_forget, body.source.def_id()) {
+        for local in body.args_iter() {
+            let arg_index = local.index() - 1;
+            let arg_ty = body.local_decls[local].ty;
+            if matches!(arg_ty.kind(), ty::Ref(..) | ty::RawPtr(..))
+                || arg_ty.is_preempt_guard_free(tcx, env)
+                || !arg_ty.needs_drop(tcx, env)
+            {
+                continue;
+            }
+            let bit = if arg_index < 64 { 1u64 << arg_index } else { 0 };
+            let returned = (analysis.domains.arg_dep_masks[RETURN_PLACE] & bit) != 0;
+            let stored_to_arg = arg_index < 8
+                && (0..body.arg_count.min(8)).any(|dst| {
+                    PreemptSummary::arg_to_arg_bit(dst, arg_index) & analysis.arg_to_arg_matrix != 0
+                });
+            if returned || stored_to_arg || analysis.escapes_arg_to_global || analysis.stores_arg_to_upvar {
+                continue;
+            }
+            let mut param_set = DenseBitSet::new_empty(body.local_decls.len());
+            param_set.insert(local);
+            let handled_in_body = body.basic_blocks.iter().any(|block| {
+                if block.is_cleanup {
+                    return false;
+                }
+                let used_in_stmt = block.statements.iter().any(|stmt| match &stmt.kind {
+                    StatementKind::Assign(assign) => {
+                        let (dst, rvalue) = &**assign;
+                        dst.local == local || super::domains::rvalue_uses_any(rvalue, &param_set)
+                    }
+                    StatementKind::SetDiscriminant { place, .. } => place.local == local,
+                    StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                        NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
+                            copy.src.place().is_some_and(|p| p.local == local)
+                                || copy.dst.place().is_some_and(|p| p.local == local)
+                        }
+                        NonDivergingIntrinsic::Assume(_) => false,
+                    },
+                    _ => false,
+                });
+                if used_in_stmt {
+                    return true;
+                }
+                match &block.terminator.kind {
+                    TerminatorKind::Drop { place, .. } => place.local == local,
+                    TerminatorKind::Call { args, .. } | TerminatorKind::TailCall { args, .. } => {
+                        args.iter().any(|arg| {
+                            arg.node.place().is_some_and(|place| {
+                                place.local == local
+                                    || (analysis.domains.arg_dep_masks[place.local] & bit) != 0
+                            })
+                        })
+                    }
+                    TerminatorKind::SwitchInt { discr, .. } => {
+                        discr.place().is_some_and(|place| place.local == local)
+                    }
+                    TerminatorKind::InlineAsm { operands, .. } => operands.iter().any(|op| match op {
+                        InlineAsmOperand::In { value, .. } => {
+                            value.place().is_some_and(|p| p.local == local)
+                        }
+                        InlineAsmOperand::InOut { in_value, out_place, .. } => {
+                            in_value.place().is_some_and(|p| p.local == local)
+                                || out_place.is_some_and(|p| p.local == local)
+                        }
+                        InlineAsmOperand::Out { place, .. } => {
+                            place.is_some_and(|p| p.local == local)
+                        }
+                        InlineAsmOperand::Const { .. }
+                        | InlineAsmOperand::SymFn { .. }
+                        | InlineAsmOperand::SymStatic { .. }
+                        | InlineAsmOperand::Label { .. } => false,
+                    }),
+                    _ => false,
+                }
+            });
+            if !handled_in_body {
+                analysis.record_poison(START_BLOCK);
+                analysis.term_deferred[START_BLOCK] = true;
+                mark_local!(
+                    analysis,
+                    START_BLOCK,
+                    DeferralCauseKind::IndefiniteEscalation,
+                    body.span,
+                );
+            }
+        }
+    }
 
     let paired_releases = if analysis.sync_acquire_blocks.is_empty()
         && analysis.unacquired_candidate_releases.is_empty()
@@ -683,6 +816,7 @@ pub(crate) fn analyze_body_with_summaries<'tcx>(
         tls_args_mask: analysis.tls_args_mask,
         unknown_raw_args_mask: analysis.unknown_raw_args_mask,
         arg_to_ret_mask: analysis.domains.arg_dep_masks[RETURN_PLACE],
+        arg_to_arg_matrix: analysis.arg_to_arg_matrix,
         diagnostic_cause,
     };
     if summary.has_any_return_obligation()

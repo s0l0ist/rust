@@ -18,6 +18,7 @@
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
@@ -127,11 +128,14 @@ bool isPreemptSafeInstructions(const Function &F, unsigned MarkerMDKind,
   const DataLayout &DL = F.getDataLayout();
   for (const BasicBlock &BB : F) {
     for (const Instruction &I : BB) {
+      auto *AMI = dyn_cast<AnyMemIntrinsic>(&I);
       // Normal cleanup landing pads / invokes in MIR-verified Preemptible
       // functions only execute while `panic_count::increase()` holds a
       // runtime deferral guard (`DEFER_DEPTH >= 1`). Catch pads remain
       // excluded fail-closed.
       if (I.getMetadata(MarkerMDKind) ||
+          isa<IndirectBrInst>(&I) ||
+          (AMI && (AMI->isVolatile() || AMI->isAtomic())) ||
           isa<CatchPadInst>(&I) || isa<CatchReturnInst>(&I) ||
           isa<CatchSwitchInst>(&I) ||
           isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I) ||
@@ -264,8 +268,11 @@ void outlineSafeLoopsInMixedFunctions(Module &M, unsigned MarkerMDKind,
             HasPollPointCall |= isPreemptPollPointCall(I);
 
           for (Instruction &I : *BB) {
+            auto *AMI = dyn_cast<AnyMemIntrinsic>(&I);
             if (isa<InvokeInst>(&I) || I.isEHPad() ||
                 I.getMetadata(MarkerMDKind) || isa<AllocaInst>(&I) ||
+                isa<IndirectBrInst>(&I) ||
+                (AMI && (AMI->isVolatile() || AMI->isAtomic())) ||
                 isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I)) {
               rejectLoop(Twine("disallowed loop instruction: ") +
                          formatInstructionBrief(I));

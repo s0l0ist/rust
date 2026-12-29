@@ -135,7 +135,7 @@ fn record_preempt_summary_report<'tcx>(
         None => (0, 0, 0),
     };
     let line = format!(
-        "{{\"crate\":{},\"def_path\":{},\"instance\":{},\"symbol\":{},\"role\":{},\"body_effect\":{},\"return_obligation\":{},\"primary_cause\":{},\"indirect_shim\":{},\"is_runtime_internal\":{},\"is_boundary\":{},\"has_sync_acquire\":{},\"returns_unknown_raw\":{},\"guard_args_mask\":{},\"tls_args_mask\":{},\"unknown_raw_args_mask\":{},\"arg_to_ret_mask\":{},\"is_section_protected_leaf\":{},\"self_emits_poison\":{},\"flags\":{},\"flag_names\":{},\"origin_span\":{},\"safe_blocks\":{},\"deferred_blocks\":{},\"poison_blocks\":{}}}\n",
+        "{{\"crate\":{},\"def_path\":{},\"instance\":{},\"symbol\":{},\"role\":{},\"body_effect\":{},\"return_obligation\":{},\"primary_cause\":{},\"indirect_shim\":{},\"is_runtime_internal\":{},\"is_boundary\":{},\"has_sync_acquire\":{},\"returns_unknown_raw\":{},\"guard_args_mask\":{},\"tls_args_mask\":{},\"unknown_raw_args_mask\":{},\"arg_to_ret_mask\":{},\"arg_to_arg_matrix\":{},\"is_section_protected_leaf\":{},\"self_emits_poison\":{},\"flags\":{},\"flag_names\":{},\"origin_span\":{},\"safe_blocks\":{},\"deferred_blocks\":{},\"poison_blocks\":{}}}\n",
         json_string(tcx.crate_name(def_id.krate).as_str()),
         json_string(&def_path),
         json_string(&instance_name),
@@ -153,6 +153,7 @@ fn record_preempt_summary_report<'tcx>(
         summary.tls_args_mask,
         summary.unknown_raw_args_mask,
         summary.arg_to_ret_mask,
+        summary.arg_to_arg_matrix,
         summary.is_section_protected_leaf(),
         summary.flags.contains(SummaryFlags::SELF_EMITS_POISON),
         summary.flags.bits(),
@@ -255,13 +256,14 @@ fn emit_preempt_trace<'tcx>(
     out.push_str(&format!("[preempt-trace][mir] {instance_name}\n"));
     out.push_str(&format!("  symbol: {symbol}\n"));
     out.push_str(&format!(
-        "  summary: role={:?} effect={:?} flags=[{flags}] guard_args=0x{:x} tls_args=0x{:x} unknown_raw_args=0x{:x} arg_to_ret=0x{:x} indirect_shim={indirect_shim:?}(output_guard_free={output_guard_free}) cause={}\n",
+        "  summary: role={:?} effect={:?} flags=[{flags}] guard_args=0x{:x} tls_args=0x{:x} unknown_raw_args=0x{:x} arg_to_ret=0x{:x} arg_to_arg=0x{:x} indirect_shim={indirect_shim:?}(output_guard_free={output_guard_free}) cause={}\n",
         summary.role,
         summary.body_effect,
         summary.guard_args_mask,
         summary.tls_args_mask,
         summary.unknown_raw_args_mask,
         summary.arg_to_ret_mask,
+        summary.arg_to_arg_matrix,
         summary.diagnostic_cause.label(),
     ));
     if let Some(res) = result {
